@@ -120,7 +120,6 @@ grind pod down                  # delete it now
 |---|---|---|---|
 | `qwen3.8-27b` | [Qwen/Qwen3.8-27B-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | `qwen` | strongest coder; 31 GB |
 | `heretic-9b` | [xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic](https://huggingface.co/xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic) | `heretic` | DeepSeek-V4-Pro reasoning distilled into Qwen3.5-9B, refusals removed; 19 GB bf16, faster, weaker at code |
-
 | `qwen4-35b-abliterated` | [SC117/Qwen4-35B-A3B-abliterated-UD-GGUF](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF) (UD-Q4_K_M) | `qwen4` | GGUF on llama.cpp; 35B MoE with 3B active, refusals removed; 35 GB download, needs a 48 GB card. `/effort` takes `xhigh`, `high`, `low` or `off` |
 
 One pod runs at a time. Add a preset for any vLLM-servable Hugging Face model in `config.toml`; anything not
