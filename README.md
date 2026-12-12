@@ -1,83 +1,73 @@
 # grind
 
-A small terminal agent that works with any chat model. Give it a goal and it keeps working (shell, files, search,
-web) until the goal is done and verified, or until you stop it.
+grind is a terminal coding agent for Anthropic and OpenAI-compatible models. Ask a question, give it a task to work through, or resume a session in the same directory. It can read and edit files, run shell commands and call MCP tools.
 
-It can also start an open model such as [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) on a rented RunPod
-GPU with one command, and deletes the pod when you stop using it.
+## Try it in a repository
 
-```
-grind "make the test suite pass"          # work on a goal, then stay in the prompt
-grind                                     # interactive chat with tools
-grind -m claude -p "summarize README.md"  # one-shot
-grind pod up                              # start Qwen3.8-27B on RunPod
-```
-
-grind is about 2,000 lines of Python, runs its own loop and never touches your Claude Code setup. The pod serves the OpenAI
-API, so other agents (OpenCode, Qwen Code, Codex, ...) can use it too.
-
-## Install
+Install with [uv](https://docs.astral.sh/uv/), Git and Python 3.11 or later.
 
 ```bash
-uv tool install --editable ~/Projects/grind     # puts `grind` on PATH
+uv tool install git+https://github.com/mkebiclioglu/grind.git
+grind --version
+grind models
 ```
 
-Config: `~/.config/grind/config.toml`. Sessions: `~/.local/share/grind/sessions`. Each session also has an event
-log, `<id>.log`: model calls, retries, errors and compactions (with the reason when one fails).
+Choose a configured model before starting. The built-in `claude` profile reads `ANTHROPIC_API_KEY` from your environment. If you already have that key set, run the following command from a repository with a README.
 
-## Goal mode
+```bash
+grind -m claude --approval ask -p "Read README.md and summarize how to run the tests."
+```
 
-Run `grind "<goal>"`, or `/goal <goal>` inside the prompt. The model works in a loop and only stops when it calls
-`goal_done` with a summary of what it did and how it checked it. If it stops early, grind tells it to continue,
-and hands control back to you after 3 stalls in a row.
+You should get one answer and return to your shell. This sends the prompt and any retrieved content to the selected model provider. For a local endpoint, use the [configuration example](#use-a-local-model) below. RunPod is optional.
 
-- **Ctrl-C** pauses. Type new instructions to redirect, press Enter to resume, or `/stop` to end the goal.
-- `grind -r` resumes the latest session in this directory; `/continue` resumes its goal.
-- When the prompt nears what the server will accept, grind has the model write a handoff summary and carries on
-  from it.
+## Use a local model
 
-## Approvals
-
-| mode | edits in cwd | edits outside cwd | shell / fetch |
-|---|---|---|---|
-| `ask` | ask | ask | ask |
-| `edits` (default) | run | ask | ask |
-| `auto` (`-y`) | run | run | run |
-
-At a prompt, `a` switches to `auto`; anything else you type denies the call and goes to the model as feedback.
-
-## Models
-
-Each profile in `config.toml` is one endpoint: `provider = "openai"` for any OpenAI-compatible server,
-`provider = "anthropic"` for the Anthropic API. Built in:
-
-- `qwen`, `heretic`, `qwen4`: the RunPod presets
-- `claude`: Claude Opus 5.5 (needs `ANTHROPIC_API_KEY`)
-
-Add your own:
+Create `~/.config/grind/config.toml` and add a profile for an existing OpenAI-compatible server. Replace the model name and context size with the ones your server supports.
 
 ```toml
-default_model = "qwen"
-env_files = ["~/Desktop/.env"]     # KEY=VALUE files loaded at startup
-
-[models.gpt]
-provider = "openai"
-base_url = "https://api.openai.com/v1"
-model = "gpt-5.5"
-api_key_env = "OPENAI_API_KEY"
-effort_style = "openai"
-effort = "medium"
-context_window = 400000
+default_model = "local"
+approval = "ask"
 
 [models.local]
 provider = "openai"
-base_url = "http://localhost:11434/v1"   # Ollama, LM Studio, llama.cpp, ...
+base_url = "http://localhost:11434/v1"
 model = "qwen3:8b"
 context_window = 32768
 ```
 
-Other fields: `api_key`, `max_tokens`, `temperature`, `top_p`, `extra_body`, `preserve_reasoning` and
-`reasoning_field`. Switch models mid-session with `/model <name>`.
+Run `grind models` to check the profile, then `grind -m local` to open a session. If the connection fails, check that the server is running and the profile uses its exact model ID. For file edits and shell commands, choose a model and endpoint that support tool calls.
+
+| Task | Command |
+| --- | --- |
+| Ask one question | `grind -p "What does this project do?"` |
+| Start an interactive session | `grind` |
+| Work toward a goal | `grind --approval ask --max-steps 10 "Fix the failing test and run it again"` |
+| Resume the most recent session here | `grind -r` |
+| List previous sessions | `grind sessions` |
+| Change models inside a session | `/model local` |
+
+## Goal mode
+
+A positional prompt starts a goal. Inside a session, use `/goal` followed by the task. The model can call tools until it reports completion with `goal_done`. Review its summary and test output yourself. If the model repeatedly stops without finishing, grind pauses for input.
+
+- Press Ctrl-C to pause, then type a correction, press Enter to resume or use `/stop`.
+- After `grind -r`, use `/continue` to resume the goal.
+- Set `--max-steps` to pause after a fixed number of model calls. The default is unlimited. Add `-x` to exit after the goal finishes.
+- When the context fills, grind asks the model for a handoff summary. Sessions and event logs live in `~/.local/share/grind/sessions`.
+
+## Approvals
+
+| Mode | Edits inside working directory | Edits elsewhere | Shell, web fetch and MCP calls |
+| --- | --- | --- | --- |
+| `ask` | Ask | Ask | Ask |
+| `edits` (default) | Allow | Ask | Ask |
+| `auto` (`-y`) | Allow | Allow | Allow |
+
+File reads can run without a prompt. At an approval prompt, `a` switches the session to automatic approval. Use `--approval ask` when reviewing a new workflow.
+
+## More model profiles
+
+Use `provider = "anthropic"` for Anthropic or `provider = "openai"` for an OpenAI-compatible API. Use `api_key_env` to name an environment variable. grind also reads `~/.config/grind/.env` by default. Keep credentials outside your repository.
 
 ## MCP servers
 
@@ -95,7 +85,7 @@ headers = { Authorization = "Bearer $SOME_TOKEN" }   # optional
 tools = ["ask_wiki_question"]        # optional: offer only these tools to the model
 ```
 
-`grind mcp` starts every server and lists its tools; `/mcp` does the same inside the prompt. The model sees them
+Run `grind mcp` to start the configured servers and list their tools. Use `/mcp` inside a session. The model sees them
 as `mcp__<server>__<tool>`. Every MCP call asks for approval unless the mode is `auto`.
 
 - Tool definitions are sent with every request. `grind mcp` shows how many tokens each server adds; with a 64K
@@ -105,60 +95,28 @@ as `mcp__<server>__<tool>`. Every MCP call asks for approval unless the mode is 
 - Not supported: OAuth sign-in (only the headers you set are sent), resources, prompts, and the old HTTP+SSE transport.
 - A local server's stderr goes to `~/.local/share/grind/mcp/<name>.log`.
 
-## RunPod
+## Optional RunPod server
+
+`grind pod up` rents a GPU, starts a model server and makes it the default profile while the pod is active. It requires `RUNPOD_API_KEY` and incurs charges. Check the available presets and pricing before starting a pod.
 
 ```bash
-grind pod presets               # list models
-grind pod up [-m heretic-9b]    # start one and make it the default model
-grind pod status                # balance, cost, idle timer
-grind pod logs                  # server log
-grind pod down                  # delete it now (the server log is saved to ~/.local/share/grind/pod-logs)
+grind pod presets
+grind pod up
+grind pod status
+grind pod logs
+grind pod down
 ```
 
-| preset | model | notes |
-|---|---|---|
-| `qwen3.8-27b` (default) | [Qwen3.8-27B-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | best at code; vLLM, ~15 min to ready |
-| `heretic-9b` | [DeepSeek-V4-Pro-Qwen3.5-9B-heretic](https://huggingface.co/xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic) | faster, weaker at code, refusals removed |
-| `qwen4-35b-abliterated` | [Qwen4-35B-A3B-abliterated GGUF](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF) | llama.cpp, ~4 min to ready, ~130 tok/s, refusals removed |
+Run `grind pod down` when finished and verify the pod is gone in RunPod. Closing the terminal alone can leave it running. The watchdog defaults to 30 minutes idle or three hours total. Use `--idle` and `--max-hours` on startup to change those limits. Avoid sending secrets to third-party hosts.
 
-`up` picks the cheapest 48 GB GPU in stock (~$0.35–0.80/hr) and gives the server a random API key. A watchdog in
-the pod deletes it after 30 min idle (`--idle`) or 3 h total (`--max-hours`), and if the server crashes or never
-starts. Your RunPod key stays on your machine. There's no network volume, so a deleted pod costs nothing, but
-weights are re-downloaded on each `up`.
+See [config.py](src/grind/config.py) for the built-in profiles, model options and GPU presets. The [pod manager](src/grind/pod.py) handles startup and teardown.
 
-The RunPod key comes from `RUNPOD_API_KEY`. Community-cloud pods run on third-party hosts, so don't send secrets
-through them.
+## Development
 
-To add a preset:
-
-```toml
-[pod.presets.my-model]
-hf_model = "org/model"
-served_name = "my-model"
-gpus = ["NVIDIA A40", "NVIDIA L40S"]
-profile = "my-model"
-tool_parser = "hermes"
-
-[models.my-model]
-provider = "openai"
-model = "my-model"
-context_window = 32768
+```bash
+git clone https://github.com/mkebiclioglu/grind.git
+cd grind
+uv run pytest
 ```
 
-For a GGUF model, set `engine = "llama.cpp"` and `hf_files`; see the `qwen4-35b-abliterated` preset in `config.py`.
-
-## Layout
-
-```
-src/grind/
-  agent.py      loop, goal mode, approvals, compaction, sessions
-  providers.py  OpenAI-compatible and Anthropic adapters
-  tools.py      bash, read/write/edit, glob, grep, fetch_url, update_plan, ask_user, goal_done
-  ui.py         terminal rendering and input
-  app.py        CLI and REPL
-  mcp.py        MCP client: stdio and HTTP servers, their tools
-  pod.py        RunPod lifecycle
-  watchdog.py   runs in the pod: status/logs endpoint and self-delete
-```
-
-`uv run pytest` runs the offline tests.
+The tests run offline. Start with [app.py](src/grind/app.py) for CLI arguments, [agent.py](src/grind/agent.py) for the goal loop and approvals, and [tools.py](src/grind/tools.py) for file and shell operations.
