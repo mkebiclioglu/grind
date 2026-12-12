@@ -290,3 +290,15 @@ def test_retries_are_for_transient_errors_only(monkeypatch):
     assert naps == [2.0, 4.0, 8.0]
     with pytest.raises(providers.ContextOverflow):
         providers._with_retries(failing(Exception("maximum context length is 65536")), lambda e: None)
+
+
+def test_qwen4_effort_and_reasoning_replay_for_llama_cpp():
+    from grind.providers import OpenAIProvider
+    prof = {**config.DEFAULTS["models"]["qwen4"], "base_url": "http://x/v1"}
+    assert OpenAIProvider({**prof, "effort": "off"})._params()[1]["chat_template_kwargs"] == \
+        {"reasoning_effort": "off", "enable_thinking": False}  # the template refuses "off" while thinking is on
+    assert OpenAIProvider(prof)._params()[1]["chat_template_kwargs"] == {"reasoning_effort": "high"}
+    out = OpenAIProvider(prof)._messages("sys", [{"role": "assistant", "content": "hi", "reasoning": "because", "_x": 1}])
+    assert out[1] == {"role": "assistant", "content": "hi", "reasoning_content": "because"}
+    vllm = OpenAIProvider({**config.DEFAULTS["models"]["qwen"], "base_url": "http://x/v1"})
+    assert vllm._messages("sys", [{"role": "assistant", "content": "hi", "reasoning": "because"}])[1]["reasoning"] == "because"

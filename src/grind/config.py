@@ -48,6 +48,17 @@ DEFAULTS = {
             "extra_body": {"top_k": 20},
             "preserve_reasoning": True,
         },
+        "qwen4": {
+            "provider": "openai",
+            "base_url": "",  # filled in by `grind pod up -m qwen4-35b-abliterated`
+            "model": "qwen4-35b-abliterated",
+            "context_window": 65536,
+            "max_tokens": 16384,
+            "effort_style": "qwen4",
+            "effort": "high",
+            "preserve_reasoning": True,
+            "reasoning_field": "reasoning_content",  # llama.cpp's name for it
+        },
         "claude": {
             "provider": "anthropic",
             "model": "claude-opus-5-5",
@@ -88,6 +99,24 @@ DEFAULTS = {
                          "NVIDIA RTX A6000", "NVIDIA RTX 6000 Ada Generation", "NVIDIA L40S", "NVIDIA L40"],
                 "disk_gb": 50,
                 "profile": "heretic",
+            },
+            # A GGUF model served by llama.cpp. Shard 2 is a 20B-parameter per-layer embedding table that is
+            # only read sparsely; the model card keeps it out of VRAM. Shard 1 plus a 64K context needs ~37 GB.
+            "qwen4-35b-abliterated": {
+                "engine": "llama.cpp",
+                "image": "ghcr.io/ggml-org/llama.cpp:server-cuda",
+                "hf_model": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                "hf_files": ["UD-Q4_K_M/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.gguf",
+                             "UD-Q4_K_M/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00002-of-00002.gguf"],
+                "served_name": "qwen4-35b-abliterated",
+                "gpus": ["NVIDIA A40", "NVIDIA RTX A6000", "NVIDIA L40S", "NVIDIA RTX 6000 Ada Generation", "NVIDIA L40"],
+                "cuda_versions": [],
+                "min_cuda": "12.8",  # the image is built on CUDA 12.8
+                "disk_gb": 60,
+                "extra_args": ["-ngl", "all", "-np", "1", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
+                               "-ot", "per_layer_token_embd=CPU"],
+                "pre_serve": [],
+                "profile": "qwen4",
             },
         },
     },

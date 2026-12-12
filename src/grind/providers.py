@@ -90,7 +90,8 @@ class OpenAIProvider:
             m2 = {k: v for k, v in m.items() if not k.startswith("_") and k != "reasoning"}
             if m["role"] == "assistant":
                 if keep_reasoning and m.get("reasoning"):
-                    m2["reasoning"] = m["reasoning"]  # vLLM's field name; renders into <think> for Qwen
+                    # the field the server reads back into <think>: vLLM's is "reasoning", llama.cpp's "reasoning_content"
+                    m2[self.p.get("reasoning_field", "reasoning")] = m["reasoning"]
                 if not m2.get("content") and not m2.get("tool_calls"):
                     m2["content"] = "(no output)"
             out.append(m2)
@@ -112,6 +113,9 @@ class OpenAIProvider:
                 ctk["enable_thinking"] = True
                 ctk["reasoning_effort"] = effort
             extra["chat_template_kwargs"] = ctk
+        elif style == "qwen4" and effort:  # xhigh | high | low | off; the template rejects "off" unless thinking is off too
+            ctk = {"reasoning_effort": effort, **({"enable_thinking": False} if effort == "off" else {})}
+            extra["chat_template_kwargs"] = {**(extra.get("chat_template_kwargs") or {}), **ctk}
         elif style == "openai" and effort:
             kw["reasoning_effort"] = effort
         if p.get("max_tokens"):

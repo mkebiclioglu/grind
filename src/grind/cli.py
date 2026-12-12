@@ -5,7 +5,7 @@ import sys
 def pod_main(argv):
     from . import pod
 
-    ap = argparse.ArgumentParser(prog="grind pod", description="Manage the RunPod vLLM server.")
+    ap = argparse.ArgumentParser(prog="grind pod", description="Manage the RunPod model server.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     u = sub.add_parser("up", help="start a pod and wait until the model is served")
     u.add_argument("-m", "--model", help="preset name (see `grind pod presets`)")
@@ -16,8 +16,8 @@ def pod_main(argv):
     u.add_argument("--no-wait", action="store_true")
     sub.add_parser("presets", help="list the models `up` can serve")
     sub.add_parser("wait", help="wait for the current pod to be ready")
-    sub.add_parser("status", help="pod, vLLM and balance status")
-    sub.add_parser("logs", help="last vLLM log lines")
+    sub.add_parser("status", help="pod, server and balance status")
+    sub.add_parser("logs", help="last server log lines")
     sub.add_parser("down", help="delete the pod now")
     a = ap.parse_args(argv)
     if a.cmd == "up":

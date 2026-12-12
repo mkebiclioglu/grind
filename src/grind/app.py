@@ -28,7 +28,7 @@ Anything else is sent as a chat message. Esc+Enter inserts a newline."""
 def build_parser():
     ap = argparse.ArgumentParser(
         prog="grind", description="Terminal agent for any chat model. `grind \"<goal>\"` works until the goal is done.",
-        epilog="Subcommands: `grind pod up|down|status|logs|wait` (RunPod vLLM server), `grind models`, `grind sessions`.")
+        epilog="Subcommands: `grind pod up|down|status|logs|wait` (RunPod model server), `grind models`, `grind sessions`.")
     ap.add_argument("goal", nargs="*", help="a goal to work on autonomously")
     ap.add_argument("-m", "--model", help="model profile name (see `grind models`)")
     ap.add_argument("-p", "--print", dest="prompt", help="one-shot: answer this prompt (with tools) and exit")

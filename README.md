@@ -3,7 +3,7 @@
 A small terminal agent harness that works with **any chat model** and has a **goal mode**: give it a goal and it keeps
 working (shell, files, search, web) until the goal is done and verified, or until you interrupt and redirect it.
 
-It also ships a one-command **RunPod vLLM server** so you can run open models such as
+It also ships a one-command **RunPod model server** (vLLM, or llama.cpp for GGUF files) so you can run open models such as
 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) on a rented GPU, with a watchdog that deletes the pod when
 you stop using it.
 
@@ -65,7 +65,7 @@ text to the model as feedback. For unattended goals, use `-y` in a directory you
 Every profile in `config.toml` is one endpoint. `provider = "openai"` covers any OpenAI-compatible server;
 `provider = "anthropic"` uses the Anthropic API. Built-in profiles:
 
-- `qwen`, `heretic`: the RunPod vLLM presets (filled in by `grind pod up [-m heretic-9b]`)
+- `qwen`, `heretic`, `qwen4`: the RunPod presets (pointed at the pod by `grind pod up [-m <preset>]`)
 - `claude`: Claude Opus 5.5 (needs `ANTHROPIC_API_KEY`)
 
 Add your own:
@@ -97,9 +97,10 @@ context_window = 32768
 ```
 
 Profile fields: `provider`, `base_url`, `model`, `api_key` or `api_key_env`, `context_window`, `max_tokens`,
-`temperature`, `top_p`, `extra_body` (merged into the request), `effort` + `effort_style` (`qwen` → chat-template
-kwargs, `openai` → `reasoning_effort`; Anthropic always uses `output_config.effort`), and `preserve_reasoning`
-(send reasoning back in history, which Qwen3.8 uses for multi-turn agent work).
+`temperature`, `top_p`, `extra_body` (merged into the request), `effort` + `effort_style` (`qwen` and `qwen4` →
+chat-template kwargs, `openai` → `reasoning_effort`; Anthropic always uses `output_config.effort`),
+`preserve_reasoning` (send reasoning back in history, which Qwen uses for multi-turn agent work) and
+`reasoning_field` (the name the server reads it from: `reasoning` on vLLM, `reasoning_content` on llama.cpp).
 
 Switch mid-session with `/model <name>`; the history carries over.
 
@@ -107,11 +108,11 @@ Switch mid-session with `/model <name>`; the history carries over.
 
 ```bash
 grind pod presets               # models `up` can serve
-grind pod up                    # default preset (Qwen3.8-27B), waits until vLLM is ready
+grind pod up                    # default preset (Qwen3.8-27B), waits until the server is ready
 grind pod up -m heretic-9b      # another preset
 grind                           # use it (`up` makes the pod's profile the default model)
 grind pod status                # balance, cost so far, idle timer
-grind pod logs                  # vLLM log tail
+grind pod logs                  # server log tail
 grind pod down                  # delete it now
 ```
 
@@ -120,8 +121,12 @@ grind pod down                  # delete it now
 | `qwen3.8-27b` | [Qwen/Qwen3.8-27B-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | `qwen` | strongest coder; 31 GB |
 | `heretic-9b` | [xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic](https://huggingface.co/xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic) | `heretic` | DeepSeek-V4-Pro reasoning distilled into Qwen3.5-9B, refusals removed; 19 GB bf16, faster, weaker at code |
 
+| `qwen4-35b-abliterated` | [SC117/Qwen4-35B-A3B-abliterated-UD-GGUF](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF) (UD-Q4_K_M) | `qwen4` | GGUF on llama.cpp; 35B MoE with 3B active, refusals removed; 35 GB download, needs a 48 GB card. `/effort` takes `xhigh`, `high`, `low` or `off` |
+
 One pod runs at a time. Add a preset for any vLLM-servable Hugging Face model in `config.toml`; anything not
-set falls back to the shared `[pod]` settings (image, parsers, context, limits):
+set falls back to the shared `[pod]` settings (image, parsers, context, limits). For a GGUF model, set
+`engine = "llama.cpp"`, the llama.cpp server image, and `hf_files` (the files to download; the first one is
+loaded), as the built-in `qwen4-35b-abliterated` preset in `config.py` does.
 
 ```toml
 [pod.presets.my-model]
@@ -139,19 +144,24 @@ model = "my-model"
 context_window = 32768
 ```
 
-Startup is ~15 min: ~7 min image pull, ~5 min weight download, ~3 min load/compile. On an L40 it gives 64K
-context (KV room for ~120K tokens). A small coding goal (write a CLI + 12 pytest tests, fix a failure, verify)
-took ~1 minute end to end.
+Startup of the vLLM presets is ~15 min: ~7 min image pull, ~5 min weight download, ~3 min load/compile. On an
+L40 it gives 64K context (KV room for ~120K tokens). A small coding goal (write a CLI + 12 pytest tests, fix a
+failure, verify) took ~1 minute end to end. The llama.cpp preset was ready ~4 min after `up` on a secure-cloud
+A40 and decoded at ~130 tokens/s; a similar small goal took 34 seconds.
 
 What `up` does:
 
 - Serves **Qwen/Qwen3.8-27B-FP8** (31 GB) with the stock `vllm/vllm-openai` image on the cheapest available 48 GB
   GPU (A40 → A6000 → L40S → RTX 6000 Ada → L40, ~$0.35–0.80/hr), 64K context, `qwen3_coder` tool parsing, the
   `qwen3` reasoning parser, and MTP speculative decoding.
-- Generates a random API key for vLLM, so the public RunPod proxy URL isn't an open endpoint.
+- Picks the cheapest GPU on the preset's list that RunPod's catalog shows in stock, across community and secure
+  cloud.
+- Generates a random API key for the server, so the public RunPod proxy URL isn't an open endpoint.
 - Starts a watchdog inside the pod that **deletes the pod** after 30 min idle (`--idle`), a 3 h hard cap
-  (`--max-hours`), 10 min after a vLLM crash, or 40 min without getting ready. It uses the pod-scoped key RunPod
-  injects into every pod, so your account API key never leaves your machine.
+  (`--max-hours`), 10 min after a server crash, or 40 min without getting ready. It asks the API with the
+  pod-scoped key RunPod injects into every pod and then ends the container, which RunPod also treats as a
+  delete, so your account API key never leaves your machine. As a last net, RunPod is told to stop the pod
+  15 min after the cap whatever happens inside it.
 - Uses no network volume, so a deleted pod costs nothing. The trade-off is re-downloading the weights on each `up`
   (a few minutes on RunPod's network). The `[pod]` table in `config.toml` overrides the model, image, GPU list,
   context length and limits.
