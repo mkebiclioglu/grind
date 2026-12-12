@@ -13,7 +13,7 @@ grind -m claude -p "summarize README.md"  # one-shot
 grind pod up                              # start Qwen3.8-27B on RunPod
 ```
 
-grind is about 1,000 lines, runs its own loop and never touches your Claude Code setup. The pod serves the OpenAI
+grind is about 2,000 lines of Python, runs its own loop and never touches your Claude Code setup. The pod serves the OpenAI
 API, so other agents (OpenCode, Qwen Code, Codex, ...) can use it too.
 
 ## Install
