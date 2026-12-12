@@ -4,7 +4,7 @@ from pathlib import Path
 
 from rich.markup import escape
 
-from . import __version__, config
+from . import __version__, config, mcp
 from .agent import Agent, list_sessions
 from .ui import UI
 
@@ -18,6 +18,7 @@ HELP = """[bold]Commands[/]
   /effort LEVEL    reasoning effort for the current model (e.g. low | medium | high | xhigh | off)
   /thinking        toggle showing the model's reasoning
   /plan            show the current plan
+  /mcp             list MCP servers and their tools
   /compact         summarize the conversation to free context
   /clear           start a new session
   /usage           token usage for this session
@@ -28,7 +29,8 @@ Anything else is sent as a chat message. Esc+Enter inserts a newline."""
 def build_parser():
     ap = argparse.ArgumentParser(
         prog="grind", description="Terminal agent for any chat model. `grind \"<goal>\"` works until the goal is done.",
-        epilog="Subcommands: `grind pod up|down|status|logs|wait` (RunPod model server), `grind models`, `grind sessions`.")
+        epilog="Subcommands: `grind pod up|down|status|logs|wait` (RunPod model server), `grind models`, `grind sessions`, "
+               "`grind mcp` (check the MCP servers in config.toml).")
     ap.add_argument("goal", nargs="*", help="a goal to work on autonomously")
     ap.add_argument("-m", "--model", help="model profile name (see `grind models`)")
     ap.add_argument("-p", "--print", dest="prompt", help="one-shot: answer this prompt (with tools) and exit")
@@ -55,6 +57,9 @@ def run(argv):
     cfg = config.load()
     if argv[:1] == ["models"]:
         return show_models(cfg)
+    if argv[:1] == ["mcp"]:
+        print("\n".join(mcp.Hub(cfg["mcp"]).describe()))
+        return
     if argv[:1] == ["sessions"]:
         for s in list_sessions()[:20]:
             print(f"{s['id']}  {s.get('profile', ''):<10} {s['cwd']}  {(s.get('goal') or '')[:60]}")
@@ -76,8 +81,9 @@ def run(argv):
         cwd = session["cwd"]
 
     profile = a.model or (session or {}).get("profile") or cfg.get("default_model")
+    hub = mcp.Hub(cfg["mcp"], warn=ui.warn) if cfg["mcp"] else None
     try:
-        agent = Agent(cfg, profile, cwd, ui, approval=approval, session=session, max_steps=a.max_steps)
+        agent = Agent(cfg, profile, cwd, ui, approval=approval, session=session, max_steps=a.max_steps, mcp=hub)
     except KeyError as e:
         sys.exit(str(e))
     _check_profile(agent, ui)
@@ -90,7 +96,8 @@ def run(argv):
         return
 
     ui.console.print(f"[bold]grind[/] {__version__} · model [bold]{agent.profile_name}[/] "
-                     f"({escape(agent.profile.get('model', ''))}) · approval {agent.approval} · {escape(cwd)}")
+                     f"({escape(agent.profile.get('model', ''))}) · approval {agent.approval} · {escape(cwd)}"
+                     + (f" · {len(hub.tools)} MCP tools" if hub else ""))
     if session:
         ui.console.print(f"[dim]Resumed session {session['id']} ({len(agent.messages)} messages).[/]")
         if agent.goal:
@@ -183,10 +190,13 @@ def repl(agent, cfg, ui):
             ui.info(f"Show reasoning: {ui.show_reasoning}")
         elif cmd == "/plan":
             ui.plan(agent.tools.plan) if agent.tools.plan else ui.info("No plan.")
+        elif cmd == "/mcp":
+            ui.console.print(escape("\n".join(agent.mcp.describe() if agent.mcp else mcp.Hub({}).describe())))
         elif cmd == "/compact":
             _guard(lambda: agent.maybe_compact(bool(agent.goal), force=True), ui)
         elif cmd == "/clear":
-            agent = Agent(cfg, agent.profile_name, agent.tools.root, ui, approval=agent.approval, max_steps=agent.max_steps)
+            agent = Agent(cfg, agent.profile_name, agent.tools.root, ui, approval=agent.approval, max_steps=agent.max_steps,
+                          mcp=agent.mcp)
             ui.info("New session.")
         elif cmd == "/usage":
             u = agent.usage

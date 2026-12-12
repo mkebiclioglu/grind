@@ -22,6 +22,7 @@ DEFAULTS = {
     "default_model": "qwen",
     "approval": "edits",  # ask | edits | auto
     "env_files": ["~/.config/grind/.env"],
+    "mcp": {},  # MCP servers, one table each; see mcp.py
     "models": {
         "qwen": {
             "provider": "openai",

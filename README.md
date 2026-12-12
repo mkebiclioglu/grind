@@ -79,6 +79,32 @@ context_window = 32768
 Other fields: `api_key`, `max_tokens`, `temperature`, `top_p`, `extra_body`, `preserve_reasoning` and
 `reasoning_field`. Switch models mid-session with `/model <name>`.
 
+## MCP servers
+
+grind can use tools from [MCP](https://modelcontextprotocol.io) servers. Add one table per server to `config.toml`:
+
+```toml
+[mcp.files]                          # a local server, started as a child process
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "~/Projects"]
+env = { TOKEN = "$MY_TOKEN" }        # optional; $NAME is read from the environment or an env_files entry
+
+[mcp.deepwiki]                       # a remote server
+url = "https://mcp.deepwiki.com/mcp"
+headers = { Authorization = "Bearer $SOME_TOKEN" }   # optional
+tools = ["ask_wiki_question"]        # optional: offer only these tools to the model
+```
+
+`grind mcp` starts every server and lists its tools; `/mcp` does the same inside the prompt. The model sees them
+as `mcp__<server>__<tool>`. Every MCP call asks for approval unless the mode is `auto`.
+
+- Tool definitions are sent with every request. `grind mcp` shows how many tokens each server adds; with a 64K
+  model, use `tools = [...]` to keep only what you need.
+- Works with servers on the current protocol (2026-07-28) and with older ones that need the `initialize` handshake,
+  over stdio and Streamable HTTP.
+- Not supported: OAuth sign-in (only the headers you set are sent), resources, prompts, and the old HTTP+SSE transport.
+- A local server's stderr goes to `~/.local/share/grind/mcp/<name>.log`.
+
 ## RunPod
 
 ```bash
@@ -130,6 +156,7 @@ src/grind/
   tools.py      bash, read/write/edit, glob, grep, fetch_url, update_plan, ask_user, goal_done
   ui.py         terminal rendering and input
   app.py        CLI and REPL
+  mcp.py        MCP client: stdio and HTTP servers, their tools
   pod.py        RunPod lifecycle
   watchdog.py   runs in the pod: status/logs endpoint and self-delete
 ```

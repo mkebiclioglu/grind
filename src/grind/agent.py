@@ -6,6 +6,7 @@ from datetime import date
 from pathlib import Path
 
 from . import config, providers
+from .mcp import McpError
 from .tools import GOAL_DONE, MUTATING, NAMES, SCHEMAS, Tools
 
 SYSTEM = """You are grind, an agent working in the user's terminal on {os}.
@@ -65,9 +66,10 @@ class ToolError(Exception):
 
 
 class Agent:
-    def __init__(self, cfg, profile_name, cwd, ui, approval=None, session=None, max_steps=0):
+    def __init__(self, cfg, profile_name, cwd, ui, approval=None, session=None, max_steps=0, mcp=None):
         self.cfg = cfg
         self.ui = ui
+        self.mcp = mcp  # an mcp.Hub, or None
         self.tools = Tools(cwd)
         self.approval = approval or cfg.get("approval", "edits")
         self.max_steps = max_steps
@@ -218,7 +220,7 @@ class Agent:
             self.save()
 
     def tool_schemas(self, goal_mode):
-        return SCHEMAS + ([GOAL_DONE] if goal_mode or self.goal else [])
+        return SCHEMAS + (self.mcp.schemas if self.mcp else []) + ([GOAL_DONE] if goal_mode or self.goal else [])
 
     def _call_model(self, messages, goal_mode, quiet=False, use_tools=True):
         def on_event(ev):
@@ -270,8 +272,15 @@ class Agent:
                 done = True
         return "done" if done else "tools"
 
+    def _is_mcp(self, name):
+        return bool(self.mcp) and name in self.mcp.tools
+
     def _needs_approval(self, name, args):
-        if name not in MUTATING or self.approval == "auto":
+        if self.approval == "auto":
+            return False
+        if self._is_mcp(name):
+            return True  # an MCP tool can do anything, whatever it says about itself
+        if name not in MUTATING:
             return False
         if self.approval == "ask":
             return True
@@ -284,7 +293,7 @@ class Agent:
         model, so a malformed call can't crash the loop or leave the call without a result."""
         try:
             return self._call_tool(call["function"]["name"], call["function"]["arguments"]), False
-        except ToolError as e:
+        except (ToolError, McpError) as e:
             msg = str(e)
         except Exception as e:  # noqa: BLE001 - tool errors go back to the model
             msg = f"{type(e).__name__}: {e}"
@@ -300,7 +309,7 @@ class Agent:
             self.ui.tool_call(name, {})
             raise ToolError(f"Invalid JSON arguments ({e}). Call the tool again with valid JSON.") from None
         self.ui.tool_call(name, args)
-        if name not in NAMES:
+        if name not in NAMES and not self._is_mcp(name):
             raise ToolError(f"Unknown tool {name!r}.")
         if name == "goal_done":
             return "Goal marked complete."
@@ -318,7 +327,7 @@ class Agent:
                 note = f": {verdict}" if verdict not in ("n", "") else ""
                 raise ToolError(f"The user denied this {name} call{note}")
 
-        out = getattr(self.tools, name)(**args)
+        out = self.mcp.call(name, args) if self._is_mcp(name) else getattr(self.tools, name)(**args)
         if name == "update_plan":
             self.ui.plan(self.tools.plan)
         else:
