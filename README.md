@@ -22,7 +22,8 @@ API, so other agents (OpenCode, Qwen Code, Codex, ...) can use it too.
 uv tool install --editable ~/Projects/grind     # puts `grind` on PATH
 ```
 
-Config: `~/.config/grind/config.toml`. Sessions: `~/.local/share/grind/sessions`.
+Config: `~/.config/grind/config.toml`. Sessions: `~/.local/share/grind/sessions`. Each session also has an event
+log, `<id>.log`: model calls, retries, errors and compactions (with the reason when one fails).
 
 ## Goal mode
 
@@ -32,7 +33,8 @@ and hands control back to you after 3 stalls in a row.
 
 - **Ctrl-C** pauses. Type new instructions to redirect, press Enter to resume, or `/stop` to end the goal.
 - `grind -r` resumes the latest session in this directory; `/continue` resumes its goal.
-- At 70% of the context window, grind has the model write a handoff summary and carries on from it.
+- When the prompt nears what the server will accept, grind has the model write a handoff summary and carries on
+  from it.
 
 ## Approvals
 
@@ -84,7 +86,7 @@ grind pod presets               # list models
 grind pod up [-m heretic-9b]    # start one and make it the default model
 grind pod status                # balance, cost, idle timer
 grind pod logs                  # server log
-grind pod down                  # delete it now
+grind pod down                  # delete it now (the server log is saved to ~/.local/share/grind/pod-logs)
 ```
 
 | preset | model | notes |
