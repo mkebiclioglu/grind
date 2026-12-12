@@ -40,6 +40,8 @@ def recorded_pod(tmp_path, monkeypatch):
     monkeypatch.setattr(pod, "balance", lambda: 5.0)
     monkeypatch.setattr(pod, "_watchdog_status", lambda st: None)
     monkeypatch.setattr(pod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(config, "DATA", tmp_path / "data")
+    monkeypatch.setattr(pod.httpx, "get", lambda url, **k: type("R", (), {"status_code": 200, "text": "log line\n"})())
     pod._save_state({"id": "abc123", "preset": "qwen3.8-27b", "profile": "qwen", "key": "k", "created": 0,
                      "gpu": "A40", "url": "u", "watchdog": "w", "model": {"base_url": "https://abc123/v1", "api_key": "k"}})
 
@@ -96,6 +98,8 @@ def test_pod_up_and_down_never_rewrite_config_toml(recorded_pod, tmp_path):
 
     pod.down()
     assert client.calls[-1][:2] == ("DELETE", "https://api.runpod.io/v2/pods/new456")
+    saved = list((tmp_path / "data" / "pod-logs").glob("*-new456.log"))  # the server log outlives the pod
+    assert len(saved) == 1 and saved[0].read_text() == "log line\n"
     assert config.load()["default_model"] == "claude" and not config.load()["models"]["heretic"]["base_url"]
     assert (tmp_path / "config.toml").read_text() == mine
 

@@ -43,7 +43,8 @@ def make(profile):
 
 def _looks_like_overflow(err):
     s = str(err).lower()
-    return any(p in s for p in ("context length", "context_length", "maximum context", "too long", "prompt is too long", "max_model_len"))
+    return any(p in s for p in ("context length", "context_length", "maximum context", "too long", "prompt is too long",
+                                "max_model_len", "context size"))  # the last one is llama.cpp's wording
 
 
 # Bugs and bad input rather than the network or the server: a retry can't help, so these fail at once.
@@ -122,7 +123,7 @@ class OpenAIProvider:
             kw["max_tokens"] = p["max_tokens"]
         return kw, extra
 
-    def complete(self, system, messages, tools, on_event):
+    def complete(self, system, messages, tools, on_event, use_tools=True):
         if not self.p.get("base_url"):  # the SDK would fall back to api.openai.com and send the conversation there
             raise RuntimeError("this profile has no base_url (for a pod profile: `grind pod up`)")
         kw, extra = self._params()
@@ -131,6 +132,8 @@ class OpenAIProvider:
             stream = self.client.chat.completions.create(
                 model=self.p["model"], messages=self._messages(system, messages),
                 tools=tools or None, stream=True, stream_options={"include_usage": True},
+                # tools stay in the prompt (same cached prefix) but the model may not call them
+                **({} if use_tools or not tools else {"tool_choice": "none"}),
                 extra_body=extra or None, **kw)
             text, reasoning, calls, usage, stop = [], [], {}, {}, ""
             for chunk in stream:
@@ -221,9 +224,9 @@ class AnthropicProvider:
                     out.append({"role": "user", "content": [block]})
         return out
 
-    def complete(self, system, messages, tools, on_event):
+    def complete(self, system, messages, tools, on_event, use_tools=True):
         p = self.p
-        kw = {}
+        kw = {} if use_tools else {"tool_choice": {"type": "none"}}
         if p.get("effort"):
             kw["output_config"] = {"effort": p["effort"]}
 

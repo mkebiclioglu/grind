@@ -340,11 +340,24 @@ def logs():
     print(r.text if r.status_code == 200 else f"HTTP {r.status_code}")
 
 
+def _keep_log(st):
+    """Save the server log locally: it dies with the pod."""
+    try:
+        r = httpx.get(st["watchdog"] + "/logs", headers={"Authorization": f"Bearer {st['key']}"}, timeout=15)
+    except httpx.HTTPError:
+        return
+    if r.status_code == 200:
+        path = config.DATA / "pod-logs" / f"{time.strftime('%Y%m%d-%H%M')}-{st['id']}.log"
+        config.write_private(path, r.text)
+        console.print(f"Server log saved to {path}")
+
+
 def down():
     st = _state()
     if not st:
         console.print("No grind pod recorded.")
         return
+    _keep_log(st)
     with _client() as c:
         r = c.delete(f"{REST}/pods/{st['id']}")
     if r.status_code in (200, 204, 404):

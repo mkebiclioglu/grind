@@ -52,6 +52,14 @@ def _project_instructions(cwd):
     return ""
 
 
+def _drop_oldest(history):
+    """The newest two thirds of a history that did not fit, cut where no tool result loses its call."""
+    cut = max(1, len(history) // 3)
+    while cut < len(history) and history[cut]["role"] == "tool":
+        cut += 1
+    return [{"role": "user", "content": "[Earlier messages were dropped to fit the context window.]"}] + history[cut:]
+
+
 class ToolError(Exception):
     """A tool call that can't run; the message goes back to the model as is."""
 
@@ -87,6 +95,17 @@ class Agent:
     @property
     def context_window(self):
         return int(self.profile.get("context_window", 65536))
+
+    @property
+    def prompt_budget(self):
+        """Tokens a prompt may use: servers refuse a request whose prompt plus max_tokens exceeds the window."""
+        return max(self.context_window - int(self.profile.get("max_tokens") or 0), self.context_window // 2)
+
+    def log(self, event, **fields):
+        """Append to the session's event log (sessions/<id>.log, one JSON object per line). The transcript only
+        holds the current state; this keeps what happened: every model call, error, retry and compaction."""
+        line = json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "event": event, **fields}, default=str)
+        config.append_private(config.SESSIONS / f"{self.id}.log", line + "\n")
 
     def _load(self, data):
         self.id = data["id"]
@@ -143,6 +162,9 @@ class Agent:
                 if not self._pause(goal_mode):
                     return
                 continue
+            except Exception as e:
+                self.log("error", error=f"{type(e).__name__}: {e}")
+                raise
             steps += 1
             if outcome == "done":
                 self.ui.goal_finished(self.goal)
@@ -198,12 +220,20 @@ class Agent:
     def tool_schemas(self, goal_mode):
         return SCHEMAS + ([GOAL_DONE] if goal_mode or self.goal else [])
 
-    def _call_model(self, messages, goal_mode, quiet=False):
-        on_event = (lambda e: None) if quiet else self.ui.on_event
-        res = self.provider.complete(self.system, messages, self.tool_schemas(goal_mode), on_event)
+    def _call_model(self, messages, goal_mode, quiet=False, use_tools=True):
+        def on_event(ev):
+            if ev.kind == "retry":
+                self.log("retry", error=ev.text)
+            if not quiet:
+                self.ui.on_event(ev)
+
+        t0 = time.time()
+        res = self.provider.complete(self.system, messages, self.tool_schemas(goal_mode), on_event, use_tools=use_tools)
         if not quiet:
             self.ui.end_stream()
         u = res.usage or {}
+        self.log("model", seconds=round(time.time() - t0, 1), usage=u, stop=res.stop, summary_call=not use_tools,
+                 tool_calls=[c["function"]["name"] for c in res.message.get("tool_calls") or []])
         self.usage["input_tokens"] += u.get("input_tokens") or 0
         self.usage["output_tokens"] += u.get("output_tokens") or 0
         self.last_context = (u.get("input_tokens") or 0) + (u.get("output_tokens") or 0)
@@ -298,29 +328,32 @@ class Agent:
     # -- context management -------------------------------------------------
 
     def maybe_compact(self, goal_mode, force=False):
-        limit = self.context_window
-        if not force and self.last_context < limit * 0.7:
+        budget = self.prompt_budget
+        if not force and self.last_context < budget * 0.8:
             return
         if len(self.messages) < 3:
             return
-        self.ui.info(f"Compacting context ({self.last_context:,} of {limit:,} tokens)...")
+        self.ui.info(f"Compacting context ({self.last_context:,} tokens; a prompt has room for {budget:,})...")
         # A user message the model hasn't answered yet is carried over word for word, not summarized.
         tail = self.messages[-1]["content"] if self.messages[-1]["role"] == "user" else None
         history = self.messages[:-1] if tail else self.messages
-        summary = None
+        summary = why = ""
         for _ in range(3):
             try:
-                res = self._call_model(history + [{"role": "user", "content": COMPACT}], goal_mode, quiet=True)
-                summary = res.message.get("content") or ""
-                break
+                # use_tools=False: mid-task, a model asked for a summary tends to call the next tool instead
+                res = self._call_model(history + [{"role": "user", "content": COMPACT}], goal_mode, quiet=True, use_tools=False)
             except providers.ContextOverflow:
-                # Drop the oldest third, starting the remainder at a user message.
-                cut = len(history) // 3
-                while cut < len(history) and history[cut]["role"] != "user":
-                    cut += 1
-                history = history[cut:] or history[-2:]
+                history, why = _drop_oldest(history), "the summary request did not fit the context window"
+                continue
+            # some models write the whole summary inside their reasoning and leave the answer empty
+            summary = (res.message.get("content") or res.message.get("reasoning") or "").strip()
+            if summary:
+                break
+            why = f"the model returned no text (stop reason {res.stop!r})"
+        self.log("compact", tokens=self.last_context, budget=budget, forced=force, ok=bool(summary),
+                 why="" if summary else why, summary_chars=len(summary), replaced=self.messages)
         if not summary:
-            self.ui.warn("Compaction failed; earlier context was dropped.")
+            self.ui.warn(f"Compaction failed: {why}. Earlier context was dropped.")
             summary = "(Earlier context was lost.)"
         kickoff = GOAL_KICKOFF.format(goal=self.goal) if self.goal else None
         parts = [kickoff] if kickoff and kickoff != tail else []

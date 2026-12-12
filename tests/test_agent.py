@@ -37,12 +37,18 @@ class Scripted:
         self.turns = list(turns)
         self.seen = []
 
-    def complete(self, system, messages, tools, on_event):
+    def complete(self, system, messages, tools, on_event, use_tools=True):
         self.seen.append([m["role"] for m in messages])
-        content, calls = self.turns.pop(0)
+        self.use_tools = getattr(self, "use_tools", []) + [use_tools]
+        turn = self.turns.pop(0)
+        if isinstance(turn, Exception):
+            raise turn
+        content, calls = turn
         msg = {"role": "assistant", "content": content}
         if calls:
             msg["tool_calls"] = calls
+        if not use_tools:
+            msg.pop("tool_calls", None)  # what tool_choice "none" enforces on a real server
         return Result(msg, {"input_tokens": 10, "output_tokens": 5}, "stop")
 
 
@@ -302,3 +308,71 @@ def test_qwen4_effort_and_reasoning_replay_for_llama_cpp():
     assert out[1] == {"role": "assistant", "content": "hi", "reasoning_content": "because"}
     vllm = OpenAIProvider({**config.DEFAULTS["models"]["qwen"], "base_url": "http://x/v1"})
     assert vllm._messages("sys", [{"role": "assistant", "content": "hi", "reasoning": "because"}])[1]["reasoning"] == "because"
+
+
+def events(a, tmp_path):
+    return [json.loads(l) for l in (tmp_path / "sessions" / f"{a.id}.log").read_text().splitlines()]
+
+
+def test_compaction_forbids_tools_retries_and_says_why_it_failed(make_agent, tmp_path):
+    from grind.providers import ContextOverflow
+    history = [{"role": "user", "content": "go"}]
+    for i in range(6):
+        c = call("bash", command=f"echo {i}")
+        history += [{"role": "assistant", "content": "", "tool_calls": [c]},
+                    {"role": "tool", "tool_call_id": c["id"], "content": str(i)}]
+
+    # too big once, then the model answers with nothing, then with a summary
+    a = make_agent([ContextOverflow("too big"), ("", None), ("Summary: six echoes.", None)])
+    a.messages, a.last_context = list(history), 10**9
+    a.maybe_compact(False)
+    assert a.provider.use_tools == [False, False, False]
+    retried = a.provider.seen[1]
+    assert retried[:2] == ["user", "assistant"] and len(retried) < len(history)  # trimmed, and no orphan tool result
+    assert "Summary: six echoes." in a.messages[0]["content"]
+    log = events(a, tmp_path)
+    compact = log[-1]
+    assert compact["event"] == "compact" and compact["ok"] and len(compact["replaced"]) == len(history)
+    assert [e["event"] for e in log].count("model") == 2
+
+    b = make_agent([("", [call("bash", command="ls")])] * 3)  # a model that keeps trying to call a tool
+    b.messages, b.last_context = list(history), 10**9
+    b.maybe_compact(False)
+    warning = next(args[0] for name, args in b.ui.log if name == "warn")
+    assert "returned no text" in warning and "(Earlier context was lost.)" in b.messages[0]["content"]
+    assert events(b, tmp_path)[-1]["why"].startswith("the model returned no text")
+
+
+def test_compaction_starts_before_a_request_can_be_refused(make_agent):
+    a = make_agent([("Summary.", None)])
+    assert (a.context_window, a.prompt_budget) == (65536, 65536 - 16384)  # the server reserves max_tokens
+    a.messages = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}, {"role": "user", "content": "c"}]
+    a.last_context = 38_000
+    a.maybe_compact(False)
+    assert len(a.messages) == 3  # 38k of a 49k budget: not yet
+    a.last_context = 40_000
+    a.maybe_compact(False)
+    assert len(a.messages) == 1
+
+
+def test_errors_and_model_calls_are_logged(make_agent, tmp_path):
+    a = make_agent([("", [call("bash", command="echo hi")]), RuntimeError("server went away")])
+    with pytest.raises(RuntimeError):
+        a.chat("go")
+    log = events(a, tmp_path)
+    assert [e["event"] for e in log] == ["model", "error"]
+    assert log[0]["tool_calls"] == ["bash"] and log[0]["usage"] == {"input_tokens": 10, "output_tokens": 5}
+    assert "server went away" in log[1]["error"]
+    assert (tmp_path / "sessions" / f"{a.id}.log").stat().st_mode & 0o777 == 0o600
+
+
+def test_llama_cpp_context_error_counts_as_overflow():
+    from grind import providers
+
+    class BadRequest(Exception):
+        status_code = 400
+
+    def fn():
+        raise BadRequest("the request exceeds the available context size, try increasing it")
+    with pytest.raises(providers.ContextOverflow):
+        providers._with_retries(fn, lambda e: None)
