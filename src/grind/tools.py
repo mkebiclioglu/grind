@@ -1,11 +1,13 @@
 """Tools the model can call. Schemas are OpenAI function format."""
 
 import fnmatch
+import html
 import os
 import re
 import shutil
 import signal
 import subprocess
+import tempfile
 from pathlib import Path
 
 import httpx
@@ -22,7 +24,8 @@ def _fn(name, desc, props, required=()):
 SCHEMAS = [
     _fn("bash", "Run a shell command (bash) in the working directory. The directory persists between calls "
         "(cd works); environment variables do not. Use for git, tests, builds, installs, and anything else. "
-        "Output is truncated to ~30k chars. Avoid interactive commands.",
+        "Output is truncated to ~30k chars. Avoid interactive commands. To leave something running (a dev server), "
+        "background it with output sent to a file: `cmd > server.log 2>&1 &`.",
         {"command": {"type": "string"},
          "timeout": {"type": "integer", "description": "seconds, default 120, max 1800"}},
         ["command"]),
@@ -63,6 +66,7 @@ GOAL_DONE = _fn("goal_done", "Call this ONLY when the goal is fully achieved and
                 {"summary": {"type": "string", "description": "what was done and how it was verified"}},
                 ["summary"])
 
+NAMES = {t["function"]["name"] for t in [*SCHEMAS, GOAL_DONE]}
 MUTATING = {"bash", "write_file", "edit_file", "fetch_url"}
 
 
@@ -73,53 +77,60 @@ def _trunc(s, limit=MAX_OUT):
     return s[:half] + f"\n\n[... {len(s) - limit} chars truncated ...]\n\n" + s[-half:]
 
 
+def _glob_regex(pattern):
+    """`**` crosses directories; `*` and `?` stay inside one path segment."""
+    rx = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+
+    def one(tok):
+        if len(tok) > 2 and tok[0] == "[" and tok[-1] == "]":  # a character class, kept as is
+            return tok.replace("[!", "[^", 1)
+        return rx.get(tok) or re.escape(tok)
+
+    return re.compile("".join(one(t) for t in re.split(r"(\*\*/|\*\*|\*|\?|\[[^\]]+\])", pattern)))
+
+
 class Tools:
     def __init__(self, cwd):
-        self.cwd = Path(cwd).resolve()
-        self.proc = None
+        self.root = Path(cwd).resolve()  # where grind was started: the boundary for unprompted edits
+        self.cwd = self.root  # the shell's directory; `cd` in bash moves it
         self.plan = []
 
     def path(self, p):
         p = Path(os.path.expanduser(p))
         return (p if p.is_absolute() else self.cwd / p).resolve()
 
-    def inside_cwd(self, p):
-        try:
-            self.path(p).relative_to(self.cwd)
-            return True
-        except ValueError:
-            return False
-
-    def interrupt(self):
-        if self.proc and self.proc.poll() is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+    def inside_root(self, p):
+        return self.path(p).is_relative_to(self.root)
 
     # -- tools -------------------------------------------------------------
 
     def bash(self, command, timeout=120):
         timeout = max(1, min(int(timeout or 120), 1800))
         marker = "__GRIND_CWD__"
-        script = f"{command}\n__rc=$?\nprintf '\\n{marker}%s' \"$PWD\"\nexit $__rc"
-        self.proc = subprocess.Popen(["bash", "-c", script], cwd=self.cwd, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-        try:
-            out, _ = self.proc.communicate(timeout=timeout)
-            timed_out = False
-        except subprocess.TimeoutExpired:
-            self.interrupt()
-            out, _ = self.proc.communicate()
-            timed_out = True
-        rc = self.proc.returncode
-        self.proc = None
-        text = out.decode("utf-8", "replace")
+        script = f"{command}\n__rc=$?\nprintf '\\n{marker}%s\\n' \"$PWD\"\nexit $__rc"
+        # Output goes to a file, not a pipe: a pipe stays open for as long as any background job the command
+        # started (`server &`) is alive, so reading it to the end would block long after the command returned.
+        with tempfile.TemporaryFile() as out:
+            proc = subprocess.Popen(["bash", "-c", script], cwd=self.cwd, stdout=out, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, start_new_session=True)
+            try:
+                proc.wait(timeout=timeout)
+                timed_out = False
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            finally:
+                if proc.poll() is None:  # timed out or Ctrl-C: kill the command and everything it started
+                    os.killpg(proc.pid, signal.SIGKILL)  # own session, so its pid is the group id
+                    proc.wait()
+            out.seek(0)
+            text = out.read().decode("utf-8", "replace")
+        rc = proc.returncode
         if marker in text:
-            text, new_cwd = text.rsplit(marker, 1)
-            text = text.removesuffix("\n")
-            if new_cwd.strip() and Path(new_cwd.strip()).is_dir():
-                self.cwd = Path(new_cwd.strip())
+            text, tail = text.rsplit(marker, 1)
+            new_cwd, _, late = tail.partition("\n")  # `late`: a background job wrote after the command ended
+            text = (text + late).removesuffix("\n")
+            if new_cwd and Path(new_cwd).is_dir():
+                self.cwd = Path(new_cwd)
         text = _trunc(text)
         if timed_out:
             text += f"\n[timed out after {timeout}s; process killed]"
@@ -149,13 +160,17 @@ class Tools:
 
     def edit_file(self, path, old_string, new_string, replace_all=False):
         p = self.path(path)
-        text = p.read_text()
+        with open(p, newline="") as f:  # newline="": don't let Python rewrite the file's line endings
+            text = f.read()
+        if "\r\n" in text:  # the model reads and writes \n; match the file's CRLF
+            old_string, new_string = (s.replace("\r\n", "\n").replace("\n", "\r\n") for s in (old_string, new_string))
         n = text.count(old_string)
         if not old_string or n == 0:
             raise ValueError("old_string not found; read the file and copy the text exactly")
         if n > 1 and not replace_all:
             raise ValueError(f"old_string occurs {n} times; add surrounding context or set replace_all")
-        p.write_text(text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1))
+        with open(p, "w", newline="") as f:
+            f.write(text.replace(old_string, new_string, -1 if replace_all else 1))
         return f"Edited {p} ({n if replace_all else 1} replacement{'s' if replace_all and n > 1 else ''})"
 
     def _walk(self, root):
@@ -166,10 +181,12 @@ class Tools:
 
     def glob(self, pattern, path=None):
         root = self.path(path or ".")
+        pattern = pattern.removeprefix("./")
+        rx = _glob_regex(pattern)
         hits = []
         for f in self._walk(root):
             rel = f.relative_to(root).as_posix()
-            if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(f.name, pattern) or Path(rel).match(pattern):
+            if rx.fullmatch(rel if "/" in pattern else f.name):  # a bare "*.py" matches at any depth
                 hits.append(rel)
                 if len(hits) >= 500:
                     break
@@ -182,8 +199,10 @@ class Tools:
             cmd = ["rg", "-n", "--no-heading", "--max-columns", "300", "-m", "50", "-e", pattern, "--", str(root)]
             if include:
                 cmd[1:1] = ["-g", include]
-            out = subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
-            return _trunc(out.replace(str(root) + "/", "")) or "no matches"
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if r.returncode > 1 and not r.stdout:  # 1 is "no matches"; 2 is a bad regex or path
+                raise ValueError(r.stderr.strip()[:500] or f"rg exited with code {r.returncode}")
+            return _trunc(r.stdout.replace(str(root) + "/", "")) or "no matches"
         rx = re.compile(pattern)
         hits = []
         files = [root] if root.is_file() else self._walk(root)
@@ -206,12 +225,14 @@ class Tools:
         if "html" in r.headers.get("content-type", ""):
             text = re.sub(r"(?is)<(script|style|noscript|svg).*?</\1>", " ", text)
             text = re.sub(r"(?s)<[^>]+>", " ", text)
-            text = re.sub(r"&nbsp;", " ", text)
+            text = html.unescape(text).replace("\xa0", " ")
             text = re.sub(r"[ \t]+", " ", text)
             text = re.sub(r"\n\s*\n+", "\n\n", text)
         return f"HTTP {r.status_code}\n" + _trunc(text.strip())
 
     def update_plan(self, items):
+        if not isinstance(items, list) or not all(isinstance(i, dict) and i.get("step") for i in items):
+            raise ValueError('items must be a list of {"step": "...", "status": "pending" | "in_progress" | "done"}')
         self.plan = items
         return "Plan updated:\n" + self.plan_text()
 

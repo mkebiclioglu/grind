@@ -1,4 +1,6 @@
 import json
+import time
+from pathlib import Path
 
 import pytest
 
@@ -116,6 +118,76 @@ def test_bash_cwd_persists(tmp_path):
     assert "exit code 3" in t.bash("exit 3")
 
 
+def test_bash_returns_while_a_background_job_runs(tmp_path):
+    t = Tools(tmp_path)
+    t0 = time.time()
+    assert t.bash("sleep 20 & echo started", timeout=10) == "started\n"
+    assert time.time() - t0 < 5
+
+
+def test_bash_timeout_kills_the_command(tmp_path):
+    t = Tools(tmp_path)
+    t0 = time.time()
+    out = t.bash("echo before; sleep 20; echo after", timeout=1)
+    assert time.time() - t0 < 5
+    assert out == "before\n\n[timed out after 1s; process killed]"
+
+
+def test_cd_does_not_move_the_edit_boundary_or_the_session(make_agent, tmp_path):
+    a = make_agent([("", [call("bash", command="cd /")]), ("ok", None)], approval="edits")
+    a.chat("go")
+    assert a.tools.cwd == Path("/")
+    assert a._needs_approval("write_file", {"path": "/etc/hosts"})
+    assert not a._needs_approval("write_file", {"path": str(tmp_path / "x.txt")})
+    saved = json.loads((tmp_path / "sessions" / f"{a.id}.json").read_text())
+    assert saved["cwd"] == str(tmp_path.resolve()) and saved["shell_cwd"] == "/"
+
+
+def test_glob(tmp_path):
+    for f in ("top.py", "src/a.py", "src/deep/b.py", "src/c.txt", ".git/x.py"):
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text("")
+    t = Tools(tmp_path)
+    assert t.glob("**/*.py").split() == ["src/a.py", "src/deep/b.py", "top.py"]
+    assert t.glob("*.py").split() == ["src/a.py", "src/deep/b.py", "top.py"]  # bare name: any depth
+    assert t.glob("src/*.py") == "src/a.py"
+    assert t.glob("./src/**/*.py").split() == ["src/a.py", "src/deep/b.py"]
+    assert t.glob("src/*.[!p]*") == "src/c.txt"
+    assert t.glob("*.rs") == "no matches"
+
+
+def test_edit_keeps_crlf_line_endings(tmp_path):
+    (tmp_path / "w.txt").write_bytes(b"one\r\ntwo\r\nthree\r\n")
+    Tools(tmp_path).edit_file("w.txt", "one\ntwo", "1\n2")
+    assert (tmp_path / "w.txt").read_bytes() == b"1\r\n2\r\nthree\r\n"
+
+
+def test_malformed_calls_become_tool_errors(make_agent):
+    a = make_agent([
+        ("", [call("update_plan", items=["just a string"])]),
+        ("", [call("path", p="x")]),  # a Tools method that is not a tool
+        ("", [call("read_file", path=5)]),
+        ("", [call("update_plan", items=[{"step": "s", "status": "pending"}])]),
+        ("done", None),
+    ])
+    a.chat("go")
+    tools = [m for m in a.messages if m["role"] == "tool"]
+    assert [bool(m.get("_is_error")) for m in tools] == [True, True, True, False]
+    assert "Unknown tool" in tools[1]["content"]
+    assert a.tools.plan == [{"step": "s", "status": "pending"}]
+
+
+def test_unanswered_tool_calls_are_repaired_on_resume(make_agent):
+    a = make_agent([("ok", None)])
+    c1, c2 = call("bash", command="ls"), call("bash", command="pwd")
+    a.messages = [{"role": "user", "content": "hi"},
+                  {"role": "assistant", "content": "", "tool_calls": [c1, c2]},
+                  {"role": "tool", "tool_call_id": c1["id"], "content": "a"}]  # killed before c2 finished
+    a.chat("still there?")
+    assert [m["role"] for m in a.messages] == ["user", "assistant", "tool", "tool", "user", "assistant"]
+    assert a.messages[3]["tool_call_id"] == c2["id"] and a.messages[3]["_is_error"]
+
+
 def test_compaction_replaces_history(make_agent):
     a = make_agent([("Summary: did stuff.", None)])
     a.goal = "g"
@@ -124,6 +196,8 @@ def test_compaction_replaces_history(make_agent):
     a.last_context = 10**9
     a.maybe_compact(True)
     assert len(a.messages) == 1 and "Summary: did stuff." in a.messages[0]["content"] and "GOAL: g" in a.messages[0]["content"]
+    assert a.messages[0]["content"].endswith("more")  # the unanswered user message survives word for word
+    assert a.provider.seen == [["user", "assistant", "user"]]  # and was not part of what got summarized
 
 
 def test_anthropic_message_conversion():
@@ -157,3 +231,33 @@ def test_sessions_are_user_only(make_agent, tmp_path):
     f = tmp_path / "sessions" / f"{a.id}.json"
     assert f.stat().st_mode & 0o777 == 0o600
     assert f.parent.stat().st_mode & 0o777 == 0o700
+
+
+def test_eof_at_an_approval_prompt_is_not_a_yes(monkeypatch):
+    from grind.ui import UI
+    ui = UI()
+    ui.interactive = True
+
+    def eof(prompt):
+        raise EOFError
+    monkeypatch.setattr("builtins.input", eof)
+    assert ui.approve("bash", {"command": "rm -rf x"}) == "stop"
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    assert ui.approve("bash", {"command": "ls"}) == "y"
+
+
+def test_user_config_merges_over_defaults():
+    cfg = config._merge(config.DEFAULTS, {"models": {"qwen": {"effort": "high", "extra_body": {"min_p": 0.1}},
+                                                     "mine": {"model": "m"}},
+                                          "pod": {"presets": {"qwen3.8-27b": {"disk_gb": 90}}}})
+    assert cfg["models"]["qwen"]["effort"] == "high" and cfg["models"]["qwen"]["model"] == "qwen3.8-27b"
+    assert cfg["models"]["qwen"]["extra_body"] == {"top_k": 20, "min_p": 0.1}
+    assert cfg["models"]["mine"] == {"model": "m"} and "claude" in cfg["models"]
+    assert cfg["pod"]["presets"]["qwen3.8-27b"]["disk_gb"] == 90 and cfg["pod"]["presets"]["qwen3.8-27b"]["profile"] == "qwen"
+    assert config.DEFAULTS["models"]["qwen"]["effort"] == "medium"  # defaults untouched
+
+
+def test_openai_profile_without_base_url_never_calls_out():
+    from grind.providers import OpenAIProvider
+    with pytest.raises(RuntimeError, match="base_url"):
+        OpenAIProvider({"model": "m", "base_url": ""}).complete("sys", [], [], lambda e: None)

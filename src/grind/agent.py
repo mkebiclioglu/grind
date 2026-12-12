@@ -6,7 +6,7 @@ from datetime import date
 from pathlib import Path
 
 from . import config, providers
-from .tools import GOAL_DONE, MUTATING, SCHEMAS, Tools
+from .tools import GOAL_DONE, MUTATING, NAMES, SCHEMAS, Tools
 
 SYSTEM = """You are grind, an agent working in the user's terminal on {os}.
 Working directory: {cwd}
@@ -52,8 +52,8 @@ def _project_instructions(cwd):
     return ""
 
 
-class Stop(Exception):
-    """User asked to stop the current goal."""
+class ToolError(Exception):
+    """A tool call that can't run; the message goes back to the model as is."""
 
 
 class Agent:
@@ -71,8 +71,8 @@ class Agent:
         self.id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
         if session:
             self._load(session)
-        self.system = SYSTEM.format(os=f"{platform.system()} {platform.machine()}", cwd=self.tools.cwd,
-                                    date=date.today().isoformat(), project=_project_instructions(self.tools.cwd))
+        self.system = SYSTEM.format(os=f"{platform.system()} {platform.machine()}", cwd=self.tools.root,
+                                    date=date.today().isoformat(), project=_project_instructions(self.tools.root))
 
     # -- setup / persistence ----------------------------------------------
 
@@ -84,16 +84,25 @@ class Agent:
         self.profile = models[name]
         self.provider = providers.make(self.profile)
 
+    @property
+    def context_window(self):
+        return int(self.profile.get("context_window", 65536))
+
     def _load(self, data):
         self.id = data["id"]
         self.messages = data["messages"]
         self.goal = data.get("goal")
         self.tools.plan = data.get("plan", [])
         self.usage = data.get("usage", self.usage)
+        shell_cwd = Path(data.get("shell_cwd") or self.tools.root)
+        if shell_cwd.is_dir():
+            self.tools.cwd = shell_cwd
 
     def save(self):
-        data = {"id": self.id, "cwd": str(self.tools.cwd), "profile": self.profile_name, "goal": self.goal,
-                "plan": self.tools.plan, "usage": self.usage, "updated": time.time(), "messages": self.messages}
+        # "cwd" is where the session was started (what `grind -r` matches on), not wherever the shell has cd'd to
+        data = {"id": self.id, "cwd": str(self.tools.root), "shell_cwd": str(self.tools.cwd),
+                "profile": self.profile_name, "goal": self.goal, "plan": self.tools.plan, "usage": self.usage,
+                "updated": time.time(), "messages": self.messages}
         # transcripts hold command output and file contents: keep them user-only
         config.write_private(config.SESSIONS / f"{self.id}.json", json.dumps(data))
 
@@ -129,14 +138,11 @@ class Agent:
             try:
                 outcome = self._step(goal_mode)
             except KeyboardInterrupt:
-                self.tools.interrupt()
                 self._repair()
                 self.ui.end_stream()
                 if not self._pause(goal_mode):
                     return
                 continue
-            except Stop:
-                return
             steps += 1
             if outcome == "done":
                 self.ui.goal_finished(self.goal)
@@ -174,18 +180,20 @@ class Agent:
         return True
 
     def _repair(self):
-        """After an interrupt, make sure every tool call has a result."""
-        if not self.messages:
+        """Give every tool call of the last assistant message a result. An interrupt, or a session that was
+        killed mid-tool and resumed, leaves calls unanswered, and providers reject such a history."""
+        last = max((i for i, m in enumerate(self.messages) if m["role"] == "assistant"), default=None)
+        if last is None:
             return
-        last_asst = max((i for i, m in enumerate(self.messages) if m["role"] == "assistant"), default=None)
-        if last_asst is None:
-            return
-        calls = self.messages[last_asst].get("tool_calls") or []
-        answered = {m.get("tool_call_id") for m in self.messages[last_asst + 1:] if m["role"] == "tool"}
-        for c in calls:
-            if c["id"] not in answered:
-                self.add({"role": "tool", "tool_call_id": c["id"], "content": "Interrupted by the user before this finished.",
-                          "_is_error": True})
+        end = last + 1  # results go right after the call, ahead of any user message that came later
+        while end < len(self.messages) and self.messages[end]["role"] == "tool":
+            end += 1
+        answered = {m["tool_call_id"] for m in self.messages[last + 1:end]}
+        missing = [{"role": "tool", "tool_call_id": c["id"], "content": "Interrupted before this finished.", "_is_error": True}
+                   for c in self.messages[last].get("tool_calls") or [] if c["id"] not in answered]
+        if missing:
+            self.messages[end:end] = missing
+            self.save()
 
     def tool_schemas(self, goal_mode):
         return SCHEMAS + ([GOAL_DONE] if goal_mode or self.goal else [])
@@ -202,6 +210,7 @@ class Agent:
         return res
 
     def _step(self, goal_mode):
+        self._repair()
         self.maybe_compact(goal_mode)
         try:
             res = self._call_model(self.messages, goal_mode)
@@ -222,7 +231,7 @@ class Agent:
             return "text"
         done = False
         for c in calls:
-            result, is_error = self._exec(c, goal_mode)
+            result, is_error = self._exec(c)
             m = {"role": "tool", "tool_call_id": c["id"], "content": result}
             if is_error:
                 m["_is_error"] = True
@@ -237,32 +246,36 @@ class Agent:
         if self.approval == "ask":
             return True
         if name in ("write_file", "edit_file"):
-            return not self.tools.inside_cwd(args.get("path", ""))
+            return not self.tools.inside_root(args.get("path", ""))
         return True  # bash, fetch_url in "edits" mode
 
-    def _exec(self, call, goal_mode):
-        name = call["function"]["name"]
+    def _exec(self, call):
+        """Run one tool call and return (result, is_error). Whatever goes wrong becomes an error result for the
+        model, so a malformed call can't crash the loop or leave the call without a result."""
         try:
-            args = json.loads(call["function"]["arguments"] or "{}")
+            return self._call_tool(call["function"]["name"], call["function"]["arguments"]), False
+        except ToolError as e:
+            msg = str(e)
+        except Exception as e:  # noqa: BLE001 - tool errors go back to the model
+            msg = f"{type(e).__name__}: {e}"
+        self.ui.tool_result(msg, True)
+        return msg, True
+
+    def _call_tool(self, name, raw_args):
+        try:
+            args = json.loads(raw_args or "{}")
             if not isinstance(args, dict):
                 raise ValueError("arguments must be a JSON object")
-        except (json.JSONDecodeError, ValueError) as e:
+        except ValueError as e:  # JSONDecodeError is a ValueError
             self.ui.tool_call(name, {})
-            msg = f"Invalid JSON arguments ({e}). Call the tool again with valid JSON."
-            self.ui.tool_result(msg, True)
-            return msg, True
+            raise ToolError(f"Invalid JSON arguments ({e}). Call the tool again with valid JSON.") from None
         self.ui.tool_call(name, args)
-
+        if name not in NAMES:
+            raise ToolError(f"Unknown tool {name!r}.")
         if name == "goal_done":
-            return "Goal marked complete.", False
+            return "Goal marked complete."
         if name == "ask_user":
-            answer = self.ui.ask(args.get("question", ""))
-            return (answer or "(no answer; use your best judgment)"), False
-        if name == "update_plan":
-            out = self.tools.update_plan(args.get("items") or [])
-            self.ui.plan(self.tools.plan)
-            self.save()
-            return out, False
+            return self.ui.ask(args.get("question", "")) or "(no answer; use your best judgment)"
 
         if self._needs_approval(name, args):
             verdict = self.ui.approve(name, args)
@@ -273,36 +286,27 @@ class Agent:
                 raise KeyboardInterrupt
             elif verdict != "y":
                 note = f": {verdict}" if verdict not in ("n", "") else ""
-                msg = f"The user denied this {name} call{note}"
-                self.ui.tool_result(msg, True)
-                return msg, True
+                raise ToolError(f"The user denied this {name} call{note}")
 
-        fn = getattr(self.tools, name, None)
-        if fn is None or name.startswith("_"):
-            msg = f"Unknown tool {name!r}."
-            self.ui.tool_result(msg, True)
-            return msg, True
-        try:
-            out = fn(**args)
+        out = getattr(self.tools, name)(**args)
+        if name == "update_plan":
+            self.ui.plan(self.tools.plan)
+        else:
             self.ui.tool_result(out, False)
-            return out, False
-        except KeyboardInterrupt:
-            raise
-        except Exception as e:  # noqa: BLE001 - tool errors go back to the model
-            msg = f"{type(e).__name__}: {e}"
-            self.ui.tool_result(msg, True)
-            return msg, True
+        return out
 
     # -- context management -------------------------------------------------
 
     def maybe_compact(self, goal_mode, force=False):
-        limit = int(self.profile.get("context_window", 65536))
+        limit = self.context_window
         if not force and self.last_context < limit * 0.7:
             return
         if len(self.messages) < 3:
             return
         self.ui.info(f"Compacting context ({self.last_context:,} of {limit:,} tokens)...")
-        history = self.messages
+        # A user message the model hasn't answered yet is carried over word for word, not summarized.
+        tail = self.messages[-1]["content"] if self.messages[-1]["role"] == "user" else None
+        history = self.messages[:-1] if tail else self.messages
         summary = None
         for _ in range(3):
             try:
@@ -316,15 +320,14 @@ class Agent:
                     cut += 1
                 history = history[cut:] or history[-2:]
         if not summary:
-            self.ui.warn("Compaction failed; keeping only the latest messages.")
+            self.ui.warn("Compaction failed; earlier context was dropped.")
             summary = "(Earlier context was lost.)"
-        parts = []
-        if self.goal:
-            parts.append(GOAL_KICKOFF.format(goal=self.goal))
+        kickoff = GOAL_KICKOFF.format(goal=self.goal) if self.goal else None
+        parts = [kickoff] if kickoff and kickoff != tail else []
         parts.append("## Summary of earlier work (context was compacted)\n" + summary)
         if self.tools.plan:
             parts.append("## Current plan\n" + self.tools.plan_text())
-        parts.append("Continue from here.")
+        parts.append(tail or "Continue from here.")
         self.messages = [{"role": "user", "content": "\n\n".join(parts)}]
         self.last_context = 0
         self.save()

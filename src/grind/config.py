@@ -106,24 +106,15 @@ def pod_settings(cfg, preset=None):
 
 
 def _merge(base, over):
+    """Deep-merge `over` onto a copy of `base`: tables merge key by key, everything else is replaced."""
     out = copy.deepcopy(base)
     for k, v in over.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict) and k != "models":
-            out[k] = _merge(out[k], v)
-        elif k == "models" and isinstance(v, dict):
-            models = out.setdefault("models", {})
-            for name, prof in v.items():
-                models[name] = _merge(models.get(name, {}), prof) if isinstance(prof, dict) else prof
-        else:
-            out[k] = v
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
     return out
 
 
 def load():
-    user = {}
-    if CONFIG_PATH.exists():
-        user = tomllib.loads(CONFIG_PATH.read_text())
-    cfg = _merge(DEFAULTS, user)
+    cfg = _merge(DEFAULTS, load_user())
     for f in cfg.get("env_files", []):
         load_env_file(Path(f).expanduser())
     return cfg
@@ -138,9 +129,9 @@ def write_private(path, text):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_name(path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)  # the mode above only applies to a new file; a leftover .tmp keeps its own
     with os.fdopen(fd, "w") as f:
         f.write(text)
-    tmp.chmod(0o600)
     tmp.replace(path)
 
 

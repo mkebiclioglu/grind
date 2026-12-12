@@ -17,7 +17,7 @@ from . import config
 
 @dataclass
 class Event:
-    kind: str  # "text" | "reasoning" | "tool_start" | "retry"
+    kind: str  # "text" | "reasoning" | "retry"
     text: str = ""
 
 
@@ -111,6 +111,8 @@ class OpenAIProvider:
         return kw, extra
 
     def complete(self, system, messages, tools, on_event):
+        if not self.p.get("base_url"):  # the SDK would fall back to api.openai.com and send the conversation there
+            raise RuntimeError("this profile has no base_url (for a pod profile: `grind pod up`)")
         kw, extra = self._params()
 
         def run():
@@ -141,7 +143,6 @@ class OpenAIProvider:
                         slot["id"] = tc.id
                     if tc.function and tc.function.name:
                         slot["name"] += tc.function.name
-                        on_event(Event("tool_start", slot["name"]))
                     if tc.function and tc.function.arguments:
                         slot["args"].append(tc.function.arguments)
             msg = {"role": "assistant", "content": "".join(text)}
@@ -222,9 +223,7 @@ class AnthropicProvider:
                 cache_control={"type": "ephemeral"}, **kw,
             ) as stream:
                 for ev in stream:
-                    if ev.type == "content_block_start" and ev.content_block.type == "tool_use":
-                        on_event(Event("tool_start", ev.content_block.name))
-                    elif ev.type == "content_block_delta":
+                    if ev.type == "content_block_delta":
                         if ev.delta.type == "text_delta":
                             on_event(Event("text", ev.delta.text))
                         elif ev.delta.type == "thinking_delta":

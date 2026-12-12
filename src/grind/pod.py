@@ -17,6 +17,7 @@ from importlib import resources
 
 import httpx
 from rich.console import Console
+from rich.markup import escape
 
 from . import config
 
@@ -41,7 +42,6 @@ def _state():
 
 
 def _save_state(s):
-    config.HOME.mkdir(parents=True, exist_ok=True)
     if s is None:
         config.POD_STATE.unlink(missing_ok=True)
         return
@@ -71,11 +71,13 @@ def _start_script(p, key_env="GRIND_VLLM_KEY"):
         args += ["--speculative-config", json.dumps({"method": "mtp", "num_speculative_tokens": 3})]
     serve = " ".join(shlex.quote(a) for a in args) + f' --api-key "${key_env}"'
     return (
+        "rm -f /tmp/vllm.exited\n"
         'echo "$GRIND_WATCHDOG_B64" | base64 -d > /tmp/grind_watchdog.py\n'
         "python3 /tmp/grind_watchdog.py &\n"
         + "".join(f"{line}\n" for line in p.get("pre_serve", []))
         + f"{serve} >> /tmp/vllm.log 2>&1\n"
         + 'echo "[grind] vllm exited with code $?" >> /tmp/vllm.log\n'
+        "touch /tmp/vllm.exited\n"  # how the watchdog knows vLLM is gone
         "sleep infinity\n"
     )
 
@@ -88,10 +90,12 @@ def presets():
         console.print(f"{mark} {name:<14} {pr.get('hf_model')}  → profile [bold]{pr.get('profile')}[/]", highlight=False)
 
 
-def _clear_profile(st):
-    """Point the old pod's profile nowhere, so it fails fast instead of retrying a dead URL."""
-    if st and st.get("profile"):
+def _forget(st):
+    """Drop a pod that no longer exists, and point its profile nowhere so it fails fast instead of retrying
+    a dead URL."""
+    if st.get("profile"):
         config.update_profile(st["profile"], base_url="", api_key="")
+    _save_state(None)
 
 
 def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True):
@@ -112,12 +116,12 @@ def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True):
     if st:
         with _client() as c:
             r = c.get(f"{REST}/pods/{st['id']}")
-        if r.status_code == 200 and r.json().get("desiredStatus") == "RUNNING":
-            console.print(f"Pod {st['id']} ({st.get('preset', '?')}) is already running. "
+        if r.status_code != 404:  # only a 404 means it's gone; an API hiccup must not make grind forget a live pod
+            what = r.json().get("desiredStatus", "?") if r.status_code == 200 else f"RunPod returned HTTP {r.status_code}"
+            console.print(f"Pod {st['id']} ({st.get('preset', '?')}) still exists ({what}). "
                           "`grind pod down` first; one pod at a time keeps the bill small.")
             return
-        _clear_profile(st)
-        _save_state(None)
+        _forget(st)
 
     bal, _ = balance()
     console.print(f"RunPod balance: [bold]${bal:.2f}[/]")
@@ -152,10 +156,10 @@ def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True):
                     pod = r.json()
                     break
                 if "no instances" not in r.text.lower():
-                    console.print(f"[dim]{cloud} cloud: {r.status_code} {r.text[:200]}[/]")
-            if pod:
+                    console.print(f"[dim]{cloud} cloud: {r.status_code} {escape(r.text[:200])}[/]")
+            if pod or attempt == 3:
                 break
-            console.print(f"[dim]No GPU free from {', '.join(gpus)}; retrying ({attempt + 1}/4)...[/]")
+            console.print(f"[dim]No GPU free from {', '.join(gpus)}; retrying ({attempt + 1}/3)...[/]")
             time.sleep(15)
     if not pod:
         sys.exit("No matching GPU available right now. Try again later or pass --gpu.")
@@ -222,7 +226,7 @@ def wait_ready(st=None, timeout_min=45):
             else:
                 line = (s.get("last_log") or ["starting..."])[-1][:150]
             if line != last:
-                console.print(f"[dim]{el//60:>2}m{el%60:02d}s[/] {line}", markup=True, highlight=False)
+                console.print(f"[dim]{el//60:>2}m{el%60:02d}s[/] {escape(line)}", highlight=False)
                 last = line
             time.sleep(10)
     except KeyboardInterrupt:
@@ -241,10 +245,12 @@ def status():
         return
     with _client() as c:
         r = c.get(f"{REST}/pods/{st['id']}")
-    if r.status_code != 200:
+    if r.status_code == 404:
         console.print(f"Pod {st['id']} is gone (watchdog or manual delete).")
-        _clear_profile(st)
-        _save_state(None)
+        _forget(st)
+        return
+    if r.status_code != 200:
+        console.print(f"[red]Could not check pod {st['id']}[/]: RunPod returned HTTP {r.status_code}. It may still be running.")
         return
     pod = r.json()
     up_min = (time.time() - st["created"]) / 60
@@ -278,7 +284,6 @@ def down():
         r = c.delete(f"{REST}/pods/{st['id']}")
     if r.status_code in (200, 204, 404):
         console.print(f"Pod {st['id']} deleted.")
-        _clear_profile(st)
-        _save_state(None)
+        _forget(st)
     else:
         console.print(f"[red]Delete failed[/] {r.status_code} {r.text[:300]}")

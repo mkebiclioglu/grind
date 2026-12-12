@@ -24,14 +24,18 @@ MAX_S = float(os.environ.get("GRIND_MAX_HOURS", "3")) * 3600
 STARTUP_S = float(os.environ.get("GRIND_STARTUP_MIN", "40")) * 60
 CRASH_GRACE_S = 600
 LOG = "/tmp/vllm.log"
+EXITED = "/tmp/vllm.exited"  # touched by the start script when `vllm serve` returns
 MARK = "/root/.grind_started"
 
 try:
     START = float(open(MARK).read().strip())
-except Exception:
+except (OSError, ValueError):
     START = time.time()
-    with open(MARK, "w") as f:
-        f.write(str(START))
+    try:
+        with open(MARK, "w") as f:
+            f.write(str(START))
+    except OSError:
+        pass  # can't persist it: after a container restart the hard cap counts from the restart
 
 state = {
     "phase": "starting",
@@ -94,20 +98,6 @@ def metrics():
     return tokens, inflight
 
 
-def vllm_alive():
-    for pid in os.listdir("/proc"):
-        if not pid.isdigit():
-            continue
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                cmd = f.read().replace(b"\0", b" ")
-        except OSError:
-            continue
-        if b"vllm serve" in cmd or b"vllm.entrypoints" in cmd:
-            return True
-    return False
-
-
 def terminate(reason):
     if state["terminating"]:
         return
@@ -140,32 +130,41 @@ def terminate(reason):
     state["terminating"] = None  # let the loop retry
 
 
+def tick(now, last_tokens):
+    """One pass of the watchdog. Returns the token count to compare against on the next pass."""
+    if now - START > MAX_S:
+        terminate(f"hard cap of {MAX_S/3600:.1f}h reached")
+    if healthy():
+        if state["phase"] != "ready":
+            state.update(phase="ready", ready_at=now, last_activity=now, crashed_at=None)
+            log("vLLM is ready")
+        tokens, inflight = metrics()
+        if tokens is not None:
+            state["tokens"] = tokens
+            if tokens != last_tokens or inflight > 0:
+                state["last_activity"] = now
+            last_tokens = tokens
+    elif os.path.exists(EXITED):
+        if state["phase"] != "crashed":
+            state.update(phase="crashed", crashed_at=now)
+            log(f"vLLM process is gone; deleting pod in {CRASH_GRACE_S//60} min")
+        if now - state["crashed_at"] > CRASH_GRACE_S:
+            terminate("vLLM crashed")
+    # A server that was ready and then hung (alive, not healthy) records no activity, so it idles out too.
+    if state["phase"] == "ready" and now - state["last_activity"] > IDLE_S:
+        terminate(f"idle for {IDLE_S/60:.0f} min")
+    elif state["phase"] == "starting" and now - START > STARTUP_S:
+        terminate(f"not ready after {STARTUP_S/60:.0f} min")
+    return last_tokens
+
+
 def loop():
     last_tokens = None
     while True:
-        now = time.time()
-        if now - START > MAX_S:
-            terminate(f"hard cap of {MAX_S/3600:.1f}h reached")
-        if healthy():
-            if state["phase"] != "ready":
-                state.update(phase="ready", ready_at=now, last_activity=now, crashed_at=None)
-                log("vLLM is ready")
-            tokens, inflight = metrics()
-            if tokens is not None:
-                state["tokens"] = tokens
-                if tokens != last_tokens or inflight > 0:
-                    state["last_activity"] = now
-                last_tokens = tokens
-            if now - state["last_activity"] > IDLE_S:
-                terminate(f"idle for {IDLE_S/60:.0f} min")
-        elif not vllm_alive():
-            if state["phase"] != "crashed":
-                state.update(phase="crashed", crashed_at=now)
-                log(f"vLLM process is gone; deleting pod in {CRASH_GRACE_S//60} min")
-            if now - state["crashed_at"] > CRASH_GRACE_S:
-                terminate("vLLM crashed")
-        elif state["phase"] == "starting" and now - START > STARTUP_S:
-            terminate(f"not ready after {STARTUP_S/60:.0f} min")
+        try:
+            last_tokens = tick(time.time(), last_tokens)
+        except Exception:  # this thread is the only thing that deletes a forgotten pod: never let it die
+            pass
         time.sleep(20)
 
 

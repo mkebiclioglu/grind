@@ -64,7 +64,7 @@ text to the model as feedback. For unattended goals, use `-y` in a directory you
 Every profile in `config.toml` is one endpoint. `provider = "openai"` covers any OpenAI-compatible server;
 `provider = "anthropic"` uses the Anthropic API. Built-in profiles:
 
-- `qwen`: the RunPod vLLM server (filled in by `grind pod up`)
+- `qwen`, `heretic`: the RunPod vLLM presets (filled in by `grind pod up [-m heretic-9b]`)
 - `claude`: Claude Opus 5.5 (needs `ANTHROPIC_API_KEY`)
 
 Add your own:

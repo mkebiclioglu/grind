@@ -6,7 +6,8 @@ from rich.markup import escape
 
 from . import config
 
-DIM, RESET, ITAL = "\x1b[2m", "\x1b[0m", "\x1b[3m"
+# no escape codes when the output is piped (`grind -p ... > file`)
+DIM, RESET, ITAL = ("\x1b[2m", "\x1b[0m", "\x1b[3m") if sys.stdout.isatty() else ("", "", "")
 
 
 class UI:
@@ -77,7 +78,7 @@ class UI:
             detail = json.dumps(args)[:200]
         first, *rest = (detail or "").splitlines() or [""]
         more = f" [dim](+{len(rest)} lines)[/]" if rest else ""
-        self.console.print(f"[bold cyan]●[/] [bold]{name}[/] {escape(first[:220])}{more}")
+        self.console.print(f"[bold cyan]●[/] [bold]{escape(name)}[/] {escape(first[:220])}{more}")
 
     def tool_result(self, text, is_error):
         lines = (text or "").splitlines()
@@ -130,8 +131,10 @@ class UI:
         try:
             a = self._input(f"Allow {name}? [y]es / [n]o / [a]lways / or type feedback: ")
         except KeyboardInterrupt:
+            a = None
+        if a is None:  # Ctrl-C or Ctrl-D: a closed prompt is not a yes
             return "stop"
-        a = (a or "").strip()
+        a = a.strip()
         return {"y": "y", "yes": "y", "": "y", "a": "a", "always": "a", "n": "n", "no": "n"}.get(a.lower(), a)
 
     def ask(self, question):

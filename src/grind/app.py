@@ -1,6 +1,6 @@
 import argparse
-import os
 import sys
+from pathlib import Path
 
 from rich.markup import escape
 
@@ -61,7 +61,7 @@ def run(argv):
         return
 
     a = build_parser().parse_args(argv)
-    cwd = os.path.abspath(os.path.expanduser(a.cwd))
+    cwd = str(Path(a.cwd).expanduser().resolve())  # resolved, like the cwd stored in sessions (/tmp is a symlink on macOS)
     approval = "auto" if a.yolo else a.approval
     ui = UI(interactive=a.prompt is None, show_reasoning=not a.hide_thinking)
 
@@ -83,7 +83,10 @@ def run(argv):
     _check_profile(agent, ui)
 
     if a.prompt is not None:
-        agent.chat(a.prompt)
+        try:
+            agent.chat(a.prompt)
+        except Exception as e:  # noqa: BLE001 - a one-shot reports API/config errors without a traceback
+            sys.exit(f"{type(e).__name__}: {e}")
         return
 
     ui.console.print(f"[bold]grind[/] {__version__} · model [bold]{agent.profile_name}[/] "
@@ -103,16 +106,14 @@ def run(argv):
 
 
 def _check_profile(agent, ui):
-    p = agent.profile
+    p, name = agent.profile, agent.profile_name
     if p.get("provider", "openai") == "openai" and not p.get("base_url"):
-        ui.warn(f"Profile {agent.profile_name!r} has no base_url. "
-                + ("Run `grind pod up` to start the RunPod server." if agent.profile_name == cfg_pod_profile(agent.cfg) else ""))
+        presets = agent.cfg["pod"].get("presets", {})
+        preset = next((k for k, pr in presets.items() if pr.get("profile") == name), None)
+        ui.warn(f"Profile {name!r} has no base_url."
+                + (f" Run `grind pod up -m {preset}` to start its RunPod server." if preset else ""))
     elif not config.api_key(p) and p.get("api_key_env"):
-        ui.warn(f"Profile {agent.profile_name!r}: ${p['api_key_env']} is not set.")
-
-
-def cfg_pod_profile(cfg):
-    return cfg.get("pod", {}).get("profile", "qwen")
+        ui.warn(f"Profile {name!r}: ${p['api_key_env']} is not set.")
 
 
 def _guard(fn, ui):
@@ -175,8 +176,7 @@ def repl(agent, cfg, ui):
             ui.info(f"Approval mode: {agent.approval}")
         elif cmd == "/effort":
             if arg:
-                agent.profile["effort"] = arg
-                agent.set_profile(agent.profile_name)
+                agent.profile["effort"] = arg  # providers read the profile on every call
             ui.info(f"Effort: {agent.profile.get('effort', '(default)')}")
         elif cmd == "/thinking":
             ui.show_reasoning = not ui.show_reasoning
@@ -186,11 +186,11 @@ def repl(agent, cfg, ui):
         elif cmd == "/compact":
             _guard(lambda: agent.maybe_compact(bool(agent.goal), force=True), ui)
         elif cmd == "/clear":
-            agent = Agent(cfg, agent.profile_name, agent.tools.cwd, ui, approval=agent.approval, max_steps=agent.max_steps)
+            agent = Agent(cfg, agent.profile_name, agent.tools.root, ui, approval=agent.approval, max_steps=agent.max_steps)
             ui.info("New session.")
         elif cmd == "/usage":
             u = agent.usage
             ui.info(f"input {u['input_tokens']:,} · output {u['output_tokens']:,} · last context {agent.last_context:,} "
-                    f"of {agent.profile.get('context_window', '?'):,}")
+                    f"of {agent.context_window:,}")
         else:
             ui.warn(f"Unknown command {cmd}. /help lists commands.")

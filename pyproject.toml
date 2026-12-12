@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "A terminal agent harness for any chat model, with a goal mode that keeps working until the job is done."
 readme = "README.md"
 requires-python = ">=3.11"
-license = "Apache-2.0"
+license = "MIT"
 dependencies = [
     "openai>=1.60",
     "anthropic>=0.50",
