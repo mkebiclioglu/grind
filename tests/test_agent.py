@@ -261,3 +261,32 @@ def test_openai_profile_without_base_url_never_calls_out():
     from grind.providers import OpenAIProvider
     with pytest.raises(RuntimeError, match="base_url"):
         OpenAIProvider({"model": "m", "base_url": ""}).complete("sys", [], [], lambda e: None)
+
+
+def test_retries_are_for_transient_errors_only(monkeypatch):
+    from grind import providers
+    naps = []
+    monkeypatch.setattr(providers.time, "sleep", naps.append)
+
+    class ApiError(Exception):
+        def __init__(self, status):
+            super().__init__(f"HTTP {status}")
+            self.status_code = status
+
+    def failing(*errors):
+        todo = list(errors)
+
+        def fn():
+            if todo:
+                raise todo.pop(0)
+            return "ok"
+        return fn
+
+    for bug in (TypeError("bad kwarg"), KeyError("model"), ApiError(400), ApiError(401)):
+        with pytest.raises(type(bug)):
+            providers._with_retries(failing(bug), lambda e: None)
+    assert naps == []  # none of those waited
+    assert providers._with_retries(failing(ApiError(503), ConnectionError("reset"), ApiError(429)), lambda e: None) == "ok"
+    assert naps == [2.0, 4.0, 8.0]
+    with pytest.raises(providers.ContextOverflow):
+        providers._with_retries(failing(Exception("maximum context length is 65536")), lambda e: None)

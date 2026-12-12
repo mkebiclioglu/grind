@@ -29,7 +29,8 @@ so omnigent (or OpenCode, Qwen Code, Codex, ...) can use it too if you want to t
 uv tool install --editable ~/Projects/grind     # puts `grind` on PATH (~/.local/bin)
 ```
 
-Config is `~/.config/grind/config.toml`; sessions are in `~/.local/share/grind/sessions`.
+Config is `~/.config/grind/config.toml`; sessions are in `~/.local/share/grind/sessions`. grind never writes to
+your config file: a running pod's URL and key live in `pod.json` next to it and apply only while the pod is up.
 
 ## Goal mode
 

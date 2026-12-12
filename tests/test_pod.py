@@ -34,8 +34,7 @@ def recorded_pod(tmp_path, monkeypatch):
     monkeypatch.setattr(pod, "balance", lambda: (5.0, 0.4))
     monkeypatch.setattr(pod, "_watchdog_status", lambda st: None)
     pod._save_state({"id": "abc123", "preset": "qwen3.8-27b", "profile": "qwen", "key": "k", "created": 0,
-                     "gpu": "A40", "url": "u", "watchdog": "w"})
-    config.update_profile("qwen", base_url="https://abc123-8000.proxy.runpod.net/v1", api_key="k")
+                     "gpu": "A40", "url": "u", "watchdog": "w", "model": {"base_url": "https://abc123/v1", "api_key": "k"}})
 
     def use(status, body=None):
         client = FakeClient(status, body)
@@ -50,7 +49,7 @@ def test_api_errors_do_not_make_grind_forget_a_pod(recorded_pod, status):
     pod.status()
     pod.up()
     assert pod._state()["id"] == "abc123"
-    assert config.load_user()["models"]["qwen"]["base_url"]
+    assert config.load()["models"]["qwen"]["base_url"] == "https://abc123/v1"
     assert not [c for c in client.calls if c[0] == "POST"]  # and `up` did not start a second pod
 
 
@@ -64,7 +63,29 @@ def test_a_deleted_pod_is_forgotten(recorded_pod):
     recorded_pod(404)
     pod.status()
     assert pod._state() is None
-    assert config.load_user()["models"]["qwen"]["base_url"] == ""
+    assert config.load()["models"]["qwen"]["base_url"] == ""
+
+
+def test_pod_up_and_down_never_rewrite_config_toml(recorded_pod, tmp_path):
+    mine = '# my notes\ndefault_model = "claude"  # day to day\n\n[models.qwen]\neffort = "high"\n'
+    (tmp_path / "config.toml").write_text(mine)
+    recorded_pod(404)
+    pod.status()  # the recorded pod is gone
+    assert config.load()["default_model"] == "claude"
+
+    client = recorded_pod(200, {"id": "new456", "costPerHr": 0.4})
+    pod.up(preset="heretic-9b", wait=False)
+    cfg = config.load()
+    assert cfg["default_model"] == "heretic"  # the pod's profile is the default while it is up
+    assert cfg["models"]["heretic"]["base_url"] == "https://new456-8000.proxy.runpod.net/v1"
+    assert cfg["models"]["heretic"]["api_key"] == pod._state()["key"]
+    assert cfg["models"]["qwen"]["effort"] == "high"
+
+    client.status = 204
+    client.delete = client.get
+    pod.down()
+    assert config.load()["default_model"] == "claude" and not config.load()["models"]["heretic"]["base_url"]
+    assert (tmp_path / "config.toml").read_text() == mine
 
 
 def test_start_script_marks_vllm_exit():

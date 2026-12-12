@@ -37,11 +37,11 @@ def _client():
     return httpx.Client(headers={"Authorization": f"Bearer {_key()}"}, timeout=30)
 
 
-def _state():
-    return json.loads(config.POD_STATE.read_text()) if config.POD_STATE.exists() else None
+_state = config.pod_state
 
 
 def _save_state(s):
+    """Record the pod, or with None forget it; its profile then has no base_url and fails fast."""
     if s is None:
         config.POD_STATE.unlink(missing_ok=True)
         return
@@ -90,14 +90,6 @@ def presets():
         console.print(f"{mark} {name:<14} {pr.get('hf_model')}  → profile [bold]{pr.get('profile')}[/]", highlight=False)
 
 
-def _forget(st):
-    """Drop a pod that no longer exists, and point its profile nowhere so it fails fast instead of retrying
-    a dead URL."""
-    if st.get("profile"):
-        config.update_profile(st["profile"], base_url="", api_key="")
-    _save_state(None)
-
-
 def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True):
     cfg = config.load()
     try:
@@ -121,7 +113,7 @@ def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True):
             console.print(f"Pod {st['id']} ({st.get('preset', '?')}) still exists ({what}). "
                           "`grind pod down` first; one pod at a time keeps the bill small.")
             return
-        _forget(st)
+        _save_state(None)
 
     bal, _ = balance()
     console.print(f"RunPod balance: [bold]${bal:.2f}[/]")
@@ -177,16 +169,13 @@ def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True):
         "url": f"https://{pod['id']}-8000.proxy.runpod.net/v1",
         "watchdog": f"https://{pod['id']}-8001.proxy.runpod.net",
     }
+    # config.load() lays these over the profile for as long as this state file exists
+    st["model"] = {"base_url": st["url"], "api_key": vkey, "model": p["served_name"], "context_window": p["max_model_len"]}
     _save_state(st)
-    config.update_profile(p["profile"], base_url=st["url"], api_key=vkey, model=p["served_name"],
-                          context_window=p["max_model_len"])
-    user = config.load_user()
-    user["default_model"] = p["profile"]
-    config.save_user(user)
     console.print(f"[bold]{preset}[/] ({p['hf_model']})")
     console.print(f"Pod [bold]{pod['id']}[/] on {gpu_name} at ${cost}/hr "
                   f"(auto-deletes after {p['idle_minutes']} min idle or {p['max_hours']}h).")
-    console.print(f"Profile [bold]{p['profile']}[/] (now the default model) points at {st['url']}")
+    console.print(f"Profile [bold]{p['profile']}[/] (the default model while the pod is up) points at {st['url']}")
     if wait:
         wait_ready(st)
 
@@ -247,7 +236,7 @@ def status():
         r = c.get(f"{REST}/pods/{st['id']}")
     if r.status_code == 404:
         console.print(f"Pod {st['id']} is gone (watchdog or manual delete).")
-        _forget(st)
+        _save_state(None)
         return
     if r.status_code != 200:
         console.print(f"[red]Could not check pod {st['id']}[/]: RunPod returned HTTP {r.status_code}. It may still be running.")
@@ -284,6 +273,6 @@ def down():
         r = c.delete(f"{REST}/pods/{st['id']}")
     if r.status_code in (200, 204, 404):
         console.print(f"Pod {st['id']} deleted.")
-        _forget(st)
+        _save_state(None)
     else:
         console.print(f"[red]Delete failed[/] {r.status_code} {r.text[:300]}")

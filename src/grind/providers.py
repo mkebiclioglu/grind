@@ -46,6 +46,11 @@ def _looks_like_overflow(err):
     return any(p in s for p in ("context length", "context_length", "maximum context", "too long", "prompt is too long", "max_model_len"))
 
 
+# Bugs and bad input rather than the network or the server: a retry can't help, so these fail at once.
+_NOT_TRANSIENT = (ArithmeticError, AssertionError, AttributeError, ImportError, LookupError, NameError,
+                  RuntimeError, TypeError, ValueError)
+
+
 def _with_retries(fn, on_event, attempts=6):
     delay = 2.0
     for i in range(attempts):
@@ -53,11 +58,14 @@ def _with_retries(fn, on_event, attempts=6):
             return fn()
         except ContextOverflow:
             raise
+        except _NOT_TRANSIENT:
+            raise
         except Exception as e:  # noqa: BLE001 - classify below
             status = getattr(e, "status_code", None)
             if _looks_like_overflow(e):
                 raise ContextOverflow(str(e)) from e
-            retryable = status is None or status in (408, 409, 429) or status >= 500
+            # No status: connection trouble. A 200: the server failed mid-stream. A 4xx is ours, except these three.
+            retryable = status is None or status < 400 or status in (408, 409, 429) or status >= 500
             if not retryable or i == attempts - 1:
                 raise
             on_event(Event("retry", f"{type(e).__name__}: {str(e)[:160]} (retry in {delay:.0f}s)"))

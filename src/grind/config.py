@@ -1,4 +1,5 @@
-"""Config lives in ~/.config/grind/config.toml (override with GRIND_HOME).
+"""Config lives in ~/.config/grind/config.toml (override with GRIND_HOME). grind only reads that file;
+what `grind pod up` learns about a running pod is kept in pod.json next to it and layered on top.
 
 A *profile* is one model endpoint. Any OpenAI-compatible server (vLLM,
 OpenAI, OpenRouter, Ollama, Gemini, Groq, ...) uses provider = "openai";
@@ -6,11 +7,10 @@ Anthropic's API uses provider = "anthropic".
 """
 
 import copy
+import json
 import os
 import tomllib
 from pathlib import Path
-
-import tomli_w
 
 HOME = Path(os.environ.get("GRIND_HOME", "~/.config/grind")).expanduser()
 CONFIG_PATH = HOME / "config.toml"
@@ -113,8 +113,16 @@ def _merge(base, over):
     return out
 
 
+def pod_state():
+    """What `grind pod up` recorded about the pod it started, or None."""
+    return json.loads(POD_STATE.read_text()) if POD_STATE.exists() else None
+
+
 def load():
     cfg = _merge(DEFAULTS, load_user())
+    pod = pod_state()
+    if pod:  # while a pod is up, its profile points at it and is the default model
+        cfg = _merge(cfg, {"default_model": pod["profile"], "models": {pod["profile"]: pod.get("model", {})}})
     for f in cfg.get("env_files", []):
         load_env_file(Path(f).expanduser())
     return cfg
@@ -133,16 +141,6 @@ def write_private(path, text):
     with os.fdopen(fd, "w") as f:
         f.write(text)
     tmp.replace(path)
-
-
-def save_user(user):
-    write_private(CONFIG_PATH, tomli_w.dumps(user))
-
-
-def update_profile(name, **fields):
-    user = load_user()
-    user.setdefault("models", {}).setdefault(name, {}).update(fields)
-    save_user(user)
 
 
 def load_env_file(path):
