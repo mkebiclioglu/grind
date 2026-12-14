@@ -41,6 +41,8 @@ TRUNCATED = ("Your previous response was cut off at the max_tokens limit. Contin
              "If you were about to write a long file or emit a long output, break it into smaller pieces "
              "(several tool calls) so each response fits.")
 
+MAX_TRUNCATED = 20  # cut-off replies in a row before pausing to ask the user
+
 COMPACT = """The conversation is about to be compacted to save context. Write a handoff summary that lets you continue
 seamlessly without the earlier messages. Include: the goal and any user instructions/preferences given along the way;
 what has been done so far; the current state (files created/changed with paths, commands that work, test status);
@@ -184,7 +186,7 @@ class Agent:
                 # A cut-off response is not a stall: keep going with a targeted nudge. But a model that
                 # truncates every turn would loop forever, so pause after several in a row.
                 truncated += 1
-                if truncated > 5:
+                if truncated > MAX_TRUNCATED:
                     self.ui.warn("The model keeps hitting max_tokens.")
                     if not self._pause(goal_mode, reason="max_tokens"):
                         return

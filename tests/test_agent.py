@@ -129,12 +129,12 @@ def test_max_tokens_goal_does_not_burn_nudges(make_agent):
 
 
 def test_max_tokens_keeps_truncating_pauses(make_agent):
-    a = make_agent([("still going", None, "length")] * 8)
+    a = make_agent([("still going", None, "length")] * (agent_mod.MAX_TRUNCATED + 3))
     a.start_goal("x")
     assert any(e[0] == "paused" and e[1][1] == "max_tokens" for e in a.ui.log)
     assert a.goal == "x"  # still pending
-    # at most 5 auto-continuations before the pause
-    assert sum(1 for m in a.messages if m["role"] == "user" and m["content"] == agent_mod.TRUNCATED) == 5
+    # at most MAX_TRUNCATED auto-continuations before the pause
+    assert sum(1 for m in a.messages if m["role"] == "user" and m["content"] == agent_mod.TRUNCATED) == agent_mod.MAX_TRUNCATED
 
 
 def test_stalled_goal_pauses(make_agent):
