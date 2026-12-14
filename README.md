@@ -1,5 +1,7 @@
 # grind
 
+[![tests](https://github.com/mkebiclioglu/grind/actions/workflows/tests.yml/badge.svg)](https://github.com/mkebiclioglu/grind/actions/workflows/tests.yml)
+
 grind is a terminal coding agent for Anthropic and OpenAI-compatible models. Ask a question, give it a task to work through, or resume a session in the same directory. It can read and edit files, run shell commands and call MCP tools.
 
 ## Try it in a repository
