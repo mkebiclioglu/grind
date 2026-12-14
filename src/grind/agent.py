@@ -37,6 +37,10 @@ Then call goal_done with a summary of what you did and how you verified it.
 NUDGE = ("You ended your turn without calling goal_done. If the goal is fully achieved and verified, call goal_done "
          "now. Otherwise continue with the next concrete step (use a tool).")
 
+TRUNCATED = ("Your previous response was cut off at the max_tokens limit. Continue exactly where you left off. "
+             "If you were about to write a long file or emit a long output, break it into smaller pieces "
+             "(several tool calls) so each response fits.")
+
 COMPACT = """The conversation is about to be compacted to save context. Write a handoff summary that lets you continue
 seamlessly without the earlier messages. Include: the goal and any user instructions/preferences given along the way;
 what has been done so far; the current state (files created/changed with paths, commands that work, test status);
@@ -149,7 +153,7 @@ class Agent:
     # -- the loop ------------------------------------------------------------
 
     def _run(self, goal_mode):
-        steps = nudges = 0
+        steps = nudges = truncated = 0
         while True:
             if goal_mode and self.max_steps and steps >= self.max_steps:
                 self.ui.warn(f"Reached --max-steps {self.max_steps}.")
@@ -174,7 +178,19 @@ class Agent:
                 self.save()
                 return
             if outcome == "tools":
-                nudges = 0
+                nudges = truncated = 0
+                continue
+            if outcome == "truncated":
+                # A cut-off response is not a stall: keep going with a targeted nudge. But a model that
+                # truncates every turn would loop forever, so pause after several in a row.
+                truncated += 1
+                if truncated > 5:
+                    self.ui.warn("The model keeps hitting max_tokens.")
+                    if not self._pause(goal_mode, reason="max_tokens"):
+                        return
+                    truncated = 0
+                    continue
+                self.add({"role": "user", "content": TRUNCATED})
                 continue
             if not goal_mode:
                 return
@@ -251,16 +267,18 @@ class Agent:
             self.maybe_compact(goal_mode, force=True)
             res = self._call_model(self.messages, goal_mode)
         msg = res.message
-        if res.stop == "length" or res.stop == "max_tokens":
+        truncated = res.stop in ("length", "max_tokens")
+        if truncated:
             self.ui.warn("Response hit max_tokens.")
-            if msg.get("tool_calls"):  # args are probably cut off
-                msg.pop("tool_calls")
-                msg.pop("_anthropic", None)
-                msg["content"] = (msg.get("content") or "") + "\n[output truncated at max_tokens]"
+            msg.pop("tool_calls", None)  # args are probably cut off
+            # Rebuild from text rather than replay raw blocks: a cut-off thinking or tool_use block can be rejected,
+            # and the replay would hide the annotation below from the model.
+            msg.pop("_anthropic", None)
+            msg["content"] = (msg.get("content") or "") + "\n[output truncated at max_tokens]"
         self.add(msg)
         calls = msg.get("tool_calls") or []
         if not calls:
-            return "text"
+            return "truncated" if truncated else "text"
         done = False
         for c in calls:
             result, is_error = self._exec(c)

@@ -43,13 +43,14 @@ class Scripted:
         turn = self.turns.pop(0)
         if isinstance(turn, Exception):
             raise turn
-        content, calls = turn
+        content, calls = turn[0], turn[1]
+        stop = turn[2] if len(turn) > 2 else "stop"
         msg = {"role": "assistant", "content": content}
         if calls:
             msg["tool_calls"] = calls
         if not use_tools:
             msg.pop("tool_calls", None)  # what tool_choice "none" enforces on a real server
-        return Result(msg, {"input_tokens": 10, "output_tokens": 5}, "stop")
+        return Result(msg, {"input_tokens": 10, "output_tokens": 5}, stop)
 
 
 @pytest.fixture
@@ -84,6 +85,56 @@ def test_chat_mode_stops_on_text(make_agent):
     a.chat("what is 6*7")
     assert a.messages[-1]["content"] == "It's 42."
     assert not any(t["function"]["name"] == "goal_done" for t in a.tool_schemas(False))
+
+
+def test_max_tokens_chat_auto_continues(make_agent):
+    # a truncated response must not end the turn: the model gets a targeted nudge and continues
+    a = make_agent([
+        ("Writing the fi", None, "length"),
+        ("The file says 42.", None),
+    ])
+    a.chat("what is in f.txt")
+    assert a.messages[-1]["content"] == "The file says 42."
+    assert "[output truncated at max_tokens]" in a.messages[1]["content"]
+    assert any(m["role"] == "user" and m["content"] == agent_mod.TRUNCATED for m in a.messages)
+
+
+def test_max_tokens_drops_raw_anthropic_blocks(make_agent):
+    # the raw blocks may hold a cut-off thinking block, and replaying them would hide the truncation note
+    a = make_agent([("Writing the fi", None, "max_tokens"), ("Done.", None)])
+    complete = a.provider.complete
+
+    def with_raw_blocks(*args, **kw):
+        res = complete(*args, **kw)
+        res.message["_anthropic"] = [{"type": "thinking", "thinking": "hmm"}]
+        return res
+    a.provider.complete = with_raw_blocks
+    a.chat("go")
+    assert "_anthropic" not in a.messages[1]
+    assert a.messages[1]["content"].endswith("[output truncated at max_tokens]")
+
+
+def test_max_tokens_goal_does_not_burn_nudges(make_agent):
+    # truncation continues with TRUNCATED, not the generic NUDGE, and the goal still finishes
+    a = make_agent([
+        ("", [call("write_file", path="f.txt", content="x")], "max_tokens"),  # tool args cut off -> call popped
+        ("", [call("write_file", path="f.txt", content="xy")]),
+        ("", [call("goal_done", summary="done")]),
+    ])
+    a.start_goal("write f.txt")
+    assert a.goal is None
+    assert not any(m["role"] == "user" and m["content"] == agent_mod.NUDGE for m in a.messages)
+    assert any(m["role"] == "user" and m["content"] == agent_mod.TRUNCATED for m in a.messages)
+    assert (a.tools.root / "f.txt").read_text() == "xy"
+
+
+def test_max_tokens_keeps_truncating_pauses(make_agent):
+    a = make_agent([("still going", None, "length")] * 8)
+    a.start_goal("x")
+    assert any(e[0] == "paused" and e[1][1] == "max_tokens" for e in a.ui.log)
+    assert a.goal == "x"  # still pending
+    # at most 5 auto-continuations before the pause
+    assert sum(1 for m in a.messages if m["role"] == "user" and m["content"] == agent_mod.TRUNCATED) == 5
 
 
 def test_stalled_goal_pauses(make_agent):
