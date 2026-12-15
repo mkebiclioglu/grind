@@ -121,6 +121,8 @@ grind pod logs
 grind pod down
 ```
 
+Weights are downloaded on every start (about 4 minutes for the 37 GB GGUF presets on a good day). Some RunPod datacenters are far slower; `grind pod status` shows where a pod landed, and `grind pod up --datacenter EU-SE-1` places the next one somewhere else.
+
 Run `grind pod down` when finished and verify the pod is gone in RunPod. Closing the terminal alone can leave it running. The watchdog defaults to 30 minutes idle or three hours total. Use `--idle` and `--max-hours` on startup to change those limits. Avoid sending secrets to third-party hosts.
 
 | Preset (`grind pod up -m`) | Model | Server | Profile |

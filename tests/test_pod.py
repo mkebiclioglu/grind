@@ -131,6 +131,22 @@ def test_up_takes_the_cheapest_gpu_in_stock_and_sends_a_v2_body(recorded_pod):
     assert config.load()["default_model"] == "qwen4"
 
 
+def test_up_can_be_kept_to_a_datacenter(recorded_pod):
+    recorded_pod(404)
+    pod.status()
+    a40 = {"id": "NVIDIA A40", "price": {"secure": 0.59}, "availability": "HIGH",
+           "dataCenters": [{"id": "CA-MTL-1", "availability": "LOW"}, {"id": "EU-SE-1", "availability": "NONE"}]}
+    a6000 = {"id": "NVIDIA RTX A6000", "price": {"secure": 0.69}, "availability": "LOW",
+             "dataCenters": [{"id": "EU-SE-1", "availability": "LOW"}]}
+    client = recorded_pod(0, script=[(200, {"gpus": []}), (200, {"gpus": [a40, a6000]}),
+                                     (201, {"id": "p2", "cost": 0.69, "gpu": {"id": "NVIDIA RTX A6000"}, "dataCenterId": "EU-SE-1"})])
+    pod.up(preset="qwen4-35b-unbound", datacenters=["EU-SE-1"], wait=False)
+    (body,) = [c[2] for c in posts(client)]
+    # the cheaper A40 has stock, but not in the datacenter asked for
+    assert body["gpu"]["id"] == "NVIDIA RTX A6000" and body["dataCenterIds"] == ["EU-SE-1"]
+    assert pod._state()["datacenter"] == "EU-SE-1"
+
+
 def test_up_stops_at_once_when_runpod_refuses_for_another_reason(recorded_pod):
     recorded_pod(404)
     pod.status()
@@ -214,7 +230,8 @@ def run_start_script(tmp_path, curl):
     try:
         log = tmp_path / "vllm.log"
         deadline = time.time() + 10
-        while time.time() < deadline and not (log.exists() and ("serving" in log.read_text() or "failed" in log.read_text())):
+        # done when the server is up, or when the script has flagged it as gone (the last thing a failure does)
+        while time.time() < deadline and not ((log.exists() and "serving" in log.read_text()) or (tmp_path / "vllm.exited").exists()):
             time.sleep(0.05)
         text, exited = log.read_text(), (tmp_path / "vllm.exited").exists()
         (tmp_path / "grind.quit").touch()  # what the watchdog does to end the container

@@ -12,6 +12,8 @@ def pod_main(argv):
     u.add_argument("--idle", type=int, help="minutes idle before the pod deletes itself")
     u.add_argument("--max-hours", type=float, help="hard runtime cap in hours")
     u.add_argument("--gpu", help='exact RunPod GPU id, e.g. "NVIDIA L40S"')
+    u.add_argument("--datacenter", action="append", metavar="ID",
+                   help="place the pod in this RunPod datacenter, e.g. EU-SE-1 (repeat for several)")
     u.add_argument("--revision", help="serve this commit, tag or branch of the model repo instead of the pinned one")
     u.add_argument("--no-mtp", action="store_true", help="disable MTP speculative decoding")
     u.add_argument("--no-wait", action="store_true")
@@ -25,7 +27,7 @@ def pod_main(argv):
     a = ap.parse_args(argv)
     if a.cmd == "up":
         pod.up(preset=a.model, idle=a.idle, max_hours=a.max_hours, gpu=a.gpu, mtp=False if a.no_mtp else None, wait=not a.no_wait,
-               revision=a.revision)
+               revision=a.revision, datacenters=a.datacenter)
     elif a.cmd == "presets":
         pod.presets(check=a.check)
     elif a.cmd == "wait":

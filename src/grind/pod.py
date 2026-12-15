@@ -239,8 +239,12 @@ def _candidates(c, p, gpus):
         r = c.get(f"{REST}/catalog/gpus", params={"include": "AVAILABILITY", "product": "POD", "cloud": cloud, **cuda})
         if r.status_code != 200:
             sys.exit(f"RunPod refused the GPU catalog request: HTTP {r.status_code} {_problem(r)}")
-        found += [(g["price"][cloud.lower()], cloud, g["id"]) for g in r.json()["gpus"]
-                  if g["id"] in gpus and g.get("availability", "NONE") != "NONE"]
+        wanted = set(p.get("data_centers") or [])
+        for g in r.json()["gpus"]:
+            here = {d["id"]: d.get("availability", "NONE") for d in g.get("dataCenters") or []}
+            stocked = any(here.get(d, "NONE") != "NONE" for d in wanted) if wanted else g.get("availability", "NONE") != "NONE"
+            if g["id"] in gpus and stocked:
+                found.append((g["price"][cloud.lower()], cloud, g["id"]))
     return sorted(found)
 
 
@@ -262,10 +266,11 @@ def _create(c, body, p, gpus):
             time.sleep(15)
     for line in dict.fromkeys(reasons):
         console.print(f"[dim]{escape(line)}[/]")
-    sys.exit("No matching GPU available right now. Try again later or pass --gpu.")
+    sys.exit("No matching GPU available right now. Try again later, or pass --gpu"
+             + (" or another --datacenter." if p.get("data_centers") else "."))
 
 
-def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True, revision=None):
+def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True, revision=None, datacenters=None):
     cfg = config.load()
     try:
         preset, p = config.pod_settings(cfg, preset)
@@ -273,6 +278,8 @@ def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True, re
         sys.exit(e.args[0])
     if revision:
         p["hf_revision"] = revision
+    if datacenters:
+        p["data_centers"] = datacenters
     if idle is not None:
         p["idle_minutes"] = idle
     if max_hours is not None:
@@ -315,6 +322,8 @@ def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True, re
         "restarts": {"policy": "NEVER", "terminateOnExit": True},
         "stopAt": stop_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if p.get("data_centers"):  # download speed differs a lot between datacenters; this is how to avoid a slow one
+        body["dataCenterIds"] = list(p["data_centers"])
     with _client() as c:
         pod = _create(c, body, p, gpus)
 
@@ -327,6 +336,7 @@ def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True, re
         "key": vkey,
         "created": time.time(),
         "gpu": gpu_name,
+        "datacenter": pod.get("dataCenterId"),
         "cost_per_hr": pod.get("cost"),
         "url": f"https://{pod['id']}-8000.proxy.runpod.net/v1",
         "watchdog": f"https://{pod['id']}-8001.proxy.runpod.net",
@@ -336,7 +346,8 @@ def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True, re
     _save_state(st)
     rev = p.get("hf_revision")
     console.print(f"[bold]{preset}[/] ({p['hf_model']} @ {rev[:10] if rev else 'main, not pinned'})", highlight=False)
-    console.print(f"Pod [bold]{pod['id']}[/] on {gpu_name} at ${pod.get('cost')}/hr "
+    console.print(f"Pod [bold]{pod['id']}[/] on {gpu_name}{' in ' + pod['dataCenterId'] if pod.get('dataCenterId') else ''} "
+                  f"at ${pod.get('cost')}/hr "
                   f"(auto-deletes after {p['idle_minutes']} min idle or {p['max_hours']}h).")
     console.print(f"Profile [bold]{p['profile']}[/] (the default model while the pod is up) points at {st['url']}")
     if wait:
@@ -406,7 +417,8 @@ def status():
     pod = r.json()
     up_min = (time.time() - st["created"]) / 60
     rev = f" @ {st['revision'][:10]}" if st.get("revision") else ""
-    console.print(f"Pod {st['id']} [bold]{st.get('preset', '')}[/]{rev} {pod.get('status')} on {st['gpu']} at ${pod.get('cost')}/hr, "
+    where = f" in {pod['dataCenterId']}" if pod.get("dataCenterId") else ""
+    console.print(f"Pod {st['id']} [bold]{st.get('preset', '')}[/]{rev} {pod.get('status')} on {st['gpu']}{where} at ${pod.get('cost')}/hr, "
                   f"up {up_min:.0f} min (~${up_min/60*float(pod.get('cost') or 0):.2f})")
     s = _watchdog_status(st)
     if s:
