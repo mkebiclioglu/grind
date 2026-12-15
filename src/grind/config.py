@@ -18,10 +18,25 @@ POD_STATE = HOME / "pod.json"
 DATA = Path(os.environ.get("GRIND_DATA", "~/.local/share/grind")).expanduser()
 SESSIONS = DATA / "sessions"
 
+# Qwen4-35B-A3B as a GGUF served by llama.cpp. Shard 2 of these files is a per-layer embedding table that is only
+# read sparsely; the model cards keep it out of VRAM. Shard 1 (~23 GB at Q4_K_M) plus a 64K context needs ~37 GB.
+_QWEN4_GGUF = {
+    "engine": "llama.cpp",
+    "image": "ghcr.io/ggml-org/llama.cpp:server-cuda-b13258",
+    "gpus": ["NVIDIA A40", "NVIDIA RTX A6000", "NVIDIA L40S", "NVIDIA RTX 6000 Ada Generation", "NVIDIA L40"],
+    "cuda_versions": [],
+    "min_cuda": "12.8",  # the image is built on CUDA 12.8
+    "disk_gb": 60,
+    "extra_args": ["-ngl", "all", "-np", "1", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
+                   "-ot", "per_layer_token_embd=CPU"],
+    "pre_serve": [],
+}
+
 DEFAULTS = {
     "default_model": "qwen",
     "approval": "edits",  # ask | edits | auto
-    "env_files": ["~/.config/grind/.env"],
+    "env_files": [str(HOME / ".env")],
+    "ui": {"markdown": True, "code_theme": "ansi_dark"},  # render replies as markdown; any Pygments theme
     "mcp": {},  # MCP servers, one table each; see mcp.py
     "models": {
         "qwen": {
@@ -57,8 +72,24 @@ DEFAULTS = {
             "max_tokens": 16384,
             "effort_style": "qwen4",
             "effort": "high",
+            "efforts": ["xhigh", "high", "low", "off"],  # all the chat template accepts
             "preserve_reasoning": True,
             "reasoning_field": "reasoning_content",  # llama.cpp's name for it
+        },
+        "unbound": {
+            "provider": "openai",
+            "base_url": "",  # filled in by `grind pod up -m qwen4-35b-unbound`
+            "model": "qwen4-35b-unbound",
+            "context_window": 65536,
+            "max_tokens": 16384,
+            "temperature": 0.7,  # the model card's sampling settings
+            "top_p": 0.95,
+            "extra_body": {"top_k": 20, "repeat_penalty": 1.0},
+            "effort_style": "qwen4",
+            "effort": "high",
+            "efforts": ["xhigh", "high", "low", "off"],
+            "preserve_reasoning": True,
+            "reasoning_field": "reasoning_content",
         },
         "claude": {
             "provider": "anthropic",
@@ -86,38 +117,43 @@ DEFAULTS = {
         # Shell lines run before `vllm serve`. The cu129 image ships a torchcodec built for CUDA 13
         # that crashes vLLM at import; it's only needed for video input, so drop it.
         "pre_serve": ["pip uninstall -y -q torchcodec >/dev/null 2>&1 || true"],
+        # Every preset pins what it serves: `hf_revision` is a commit of the model repo, and the images above and
+        # below are fixed builds, so a pod started next month runs what was tested, not whatever was pushed since.
+        # `grind pod presets --check` shows which pins upstream has moved past.
         "presets": {
             "qwen3.8-27b": {
                 "hf_model": "Qwen/Qwen3.8-27B-FP8",
+                "hf_revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
                 "served_name": "qwen3.8-27b",
                 "gpus": ["NVIDIA A40", "NVIDIA RTX A6000", "NVIDIA L40S", "NVIDIA RTX 6000 Ada Generation", "NVIDIA L40"],
                 "profile": "qwen",
             },
             "heretic-9b": {
                 "hf_model": "xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic",
+                "hf_revision": "fbccdc6adf70a1981e8f40e91a8370e428e4f998",
                 "served_name": "heretic-9b",
                 "gpus": ["NVIDIA A40", "NVIDIA RTX PRO 4500 Blackwell", "NVIDIA GeForce RTX 5090",
                          "NVIDIA RTX A6000", "NVIDIA RTX 6000 Ada Generation", "NVIDIA L40S", "NVIDIA L40"],
                 "disk_gb": 50,
                 "profile": "heretic",
             },
-            # A GGUF model served by llama.cpp. Shard 2 is a 20B-parameter per-layer embedding table that is
-            # only read sparsely; the model card keeps it out of VRAM. Shard 1 plus a 64K context needs ~37 GB.
             "qwen4-35b-abliterated": {
-                "engine": "llama.cpp",
-                "image": "ghcr.io/ggml-org/llama.cpp:server-cuda",
+                **_QWEN4_GGUF,
                 "hf_model": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                "hf_revision": "4d8ae58fb4b3d26bba0f1e28ba948d7f6b3f8ff3",
                 "hf_files": ["UD-Q4_K_M/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.gguf",
                              "UD-Q4_K_M/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00002-of-00002.gguf"],
                 "served_name": "qwen4-35b-abliterated",
-                "gpus": ["NVIDIA A40", "NVIDIA RTX A6000", "NVIDIA L40S", "NVIDIA RTX 6000 Ada Generation", "NVIDIA L40"],
-                "cuda_versions": [],
-                "min_cuda": "12.8",  # the image is built on CUDA 12.8
-                "disk_gb": 60,
-                "extra_args": ["-ngl", "all", "-np", "1", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
-                               "-ot", "per_layer_token_embd=CPU"],
-                "pre_serve": [],
                 "profile": "qwen4",
+            },
+            "qwen4-35b-unbound": {
+                **_QWEN4_GGUF,
+                "hf_model": "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+                "hf_revision": "74e548b96fc84abbbfeedec9e169d47c23498d01",  # the repo's v1.4 tag
+                "hf_files": ["Q4_K_M/Qwen4-35B-A3B-Unbound-Q4_K_M-00001-of-00002.gguf",
+                             "Q4_K_M/Qwen4-35B-A3B-Unbound-Q4_K_M-00002-of-00002.gguf"],
+                "served_name": "qwen4-35b-unbound",
+                "profile": "unbound",
             },
         },
     },

@@ -53,14 +53,15 @@ def log(msg):
         f.write(f"[grind-watchdog] {msg}\n")
 
 
-def tail(n=60):
+def tail(n=60, max_bytes=200_000):
+    """The last n lines of the server log (n=None: every line that fits in max_bytes)."""
     try:
         with open(LOG, "rb") as f:
             f.seek(0, 2)
             size = f.tell()
-            f.seek(max(0, size - 200_000))
+            f.seek(max(0, size - max_bytes))
             lines = f.read().decode("utf-8", "replace").splitlines()
-        return lines[-n:]
+        return lines if n is None else lines[-n:]
     except FileNotFoundError:
         return []
 
@@ -171,7 +172,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         now = time.time()
         if self.path.startswith("/logs"):
-            body = "\n".join(tail(400)).encode()
+            # ?all=1: the whole log (the startup lines say which build and model loaded), capped at 5 MB
+            body = "\n".join(tail(None, 5_000_000) if "all=1" in self.path else tail(400)).encode()
             ctype = "text/plain"
         else:
             payload = dict(state)

@@ -189,7 +189,7 @@ class Tools:
             if rx.fullmatch(rel if "/" in pattern else f.name):  # a bare "*.py" matches at any depth
                 hits.append(rel)
                 if len(hits) >= 500:
-                    break
+                    return "\n".join(sorted(hits)) + "\n[stopped at 500 matches; narrow the pattern or the path]"
         return "\n".join(sorted(hits)) or "no matches"
 
     def grep(self, pattern, path=None, include=None):

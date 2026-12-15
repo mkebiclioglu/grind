@@ -12,24 +12,28 @@ def pod_main(argv):
     u.add_argument("--idle", type=int, help="minutes idle before the pod deletes itself")
     u.add_argument("--max-hours", type=float, help="hard runtime cap in hours")
     u.add_argument("--gpu", help='exact RunPod GPU id, e.g. "NVIDIA L40S"')
+    u.add_argument("--revision", help="serve this commit, tag or branch of the model repo instead of the pinned one")
     u.add_argument("--no-mtp", action="store_true", help="disable MTP speculative decoding")
     u.add_argument("--no-wait", action="store_true")
-    sub.add_parser("presets", help="list the models `up` can serve")
+    pr = sub.add_parser("presets", help="list the models `up` can serve and the revisions they are pinned to")
+    pr.add_argument("--check", action="store_true", help="ask Hugging Face whether each model has moved past its pin")
     sub.add_parser("wait", help="wait for the current pod to be ready")
     sub.add_parser("status", help="pod, server and balance status")
-    sub.add_parser("logs", help="last server log lines")
+    lg = sub.add_parser("logs", help="last server log lines")
+    lg.add_argument("--all", action="store_true", help="the whole log, from startup")
     sub.add_parser("down", help="delete the pod now")
     a = ap.parse_args(argv)
     if a.cmd == "up":
-        pod.up(preset=a.model, idle=a.idle, max_hours=a.max_hours, gpu=a.gpu, mtp=False if a.no_mtp else None, wait=not a.no_wait)
+        pod.up(preset=a.model, idle=a.idle, max_hours=a.max_hours, gpu=a.gpu, mtp=False if a.no_mtp else None, wait=not a.no_wait,
+               revision=a.revision)
     elif a.cmd == "presets":
-        pod.presets()
+        pod.presets(check=a.check)
     elif a.cmd == "wait":
         pod.wait_ready()
     elif a.cmd == "status":
         pod.status()
     elif a.cmd == "logs":
-        pod.logs()
+        pod.logs(everything=a.all)
     elif a.cmd == "down":
         pod.down()
 

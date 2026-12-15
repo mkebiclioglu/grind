@@ -142,10 +142,17 @@ def test_up_stops_at_once_when_runpod_refuses_for_another_reason(recorded_pod):
 
 
 @pytest.mark.parametrize("preset,expect", [
-    ("qwen3.8-27b", ["vllm serve Qwen/Qwen3.8-27B-FP8", "--speculative-config", "--tool-call-parser qwen3_coder"]),
+    ("qwen3.8-27b", ["vllm serve Qwen/Qwen3.8-27B-FP8", "--speculative-config", "--tool-call-parser qwen3_coder",
+                     "--revision c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
+                     "--tokenizer-revision c3a462cc3d38cf351f3b26cbd763469eeb74ef81"]),
     ("qwen4-35b-abliterated", ["/app/llama-server -m /models/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.gguf",
                                "--spec-type draft-mtp", "-np 1", "--metrics", "apt-get install -y -qq python3",
-                               "resolve/main/UD-Q4_K_M/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00002-of-00002.gguf"]),
+                               "resolve/4d8ae58fb4b3d26bba0f1e28ba948d7f6b3f8ff3/UD-Q4_K_M/"
+                               "Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00002-of-00002.gguf"]),
+    ("qwen4-35b-unbound", ["/app/llama-server -m /models/Qwen4-35B-A3B-Unbound-Q4_K_M-00001-of-00002.gguf",
+                           "--alias qwen4-35b-unbound", "-ot per_layer_token_embd=CPU",
+                           "huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/resolve/"
+                           "74e548b96fc84abbbfeedec9e169d47c23498d01/Q4_K_M/Qwen4-35B-A3B-Unbound-Q4_K_M-00001-of-00002.gguf"]),
 ])
 def test_start_script(preset, expect, tmp_path):
     import subprocess
@@ -156,6 +163,159 @@ def test_start_script(preset, expect, tmp_path):
     assert ("torchcodec" in script) == (preset == "qwen3.8-27b")  # vLLM-image fixes stay out of other engines
     assert script.index("grind_watchdog.py &") < script.index(expect[0])  # the watchdog is up before the server
     assert subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True).returncode == 0
+
+
+def test_every_built_in_preset_is_pinned_and_complete():
+    cfg = config._merge(config.DEFAULTS, {})
+    for name in cfg["pod"]["presets"]:
+        _, p = config.pod_settings(cfg, name)
+        pod._check_preset(name, p)  # exits on a missing setting
+        assert len(p["hf_revision"]) == 40 and p["profile"] in cfg["models"]
+        assert p["image"].rsplit(":", 1)[1] not in ("latest", "server-cuda")  # a fixed build, not a moving tag
+        assert "/resolve/main/" not in pod._start_script(p)
+
+
+def test_revision_override_reaches_the_download_and_vllm(recorded_pod):
+    cfg = config._merge(config.DEFAULTS, {})
+    _, gguf = config.pod_settings(cfg, "qwen4-35b-unbound")
+    assert "/resolve/v1.5/Q4_K_M/" in pod._start_script({**gguf, "hf_revision": "v1.5"})
+    _, vllm = config.pod_settings(cfg, "qwen3.8-27b")
+    assert "--revision" not in pod._start_script({**vllm, "hf_revision": ""})  # an unpinned preset serves main
+
+
+def test_a_preset_missing_a_setting_is_refused_before_a_pod_is_rented(recorded_pod, tmp_path):
+    (tmp_path / "config.toml").write_text(
+        '[pod.presets.mine]\nhf_model = "me/model"\nserved_name = "mine"\ngpus = ["NVIDIA A40"]\n')
+    recorded_pod(404)
+    pod.status()  # forget the recorded pod
+    client = recorded_pod(0, script=[catalog("community", a40=(0.35, "LOW")), catalog("secure"),
+                                     (201, {"id": "orphan", "cost": 0.35, "gpu": {"id": "NVIDIA A40"}})])
+    with pytest.raises(SystemExit, match="missing: profile"):
+        pod.up(preset="mine", wait=False)
+    assert not client.calls and pod._state() is None
+
+
+def run_start_script(tmp_path, curl):
+    """Run a llama.cpp preset's start script for real, with its paths moved under tmp_path and stand-ins for
+    curl and the server. Returns (server log, whether the script flagged the server as gone)."""
+    import os
+    import subprocess
+    import time
+    _, p = config.pod_settings(config._merge(config.DEFAULTS, {}), "qwen4-35b-unbound")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in {"curl": curl, "llama-server": 'echo "serving $2"; sleep 30', "python3": "exit 0"}.items():
+        (bin_dir / name).write_text(f"#!/bin/bash\n{body}\n")
+        (bin_dir / name).chmod(0o755)
+    script = (pod._start_script(p).replace("/tmp/", f"{tmp_path}/").replace("/models", f"{tmp_path}/models")
+              .replace("/app/llama-server", "llama-server").replace("sleep 5", "sleep 0.1").replace("sleep 20", "sleep 0.1").replace("sleep 3", "sleep 0.01"))
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "GRIND_VLLM_KEY": "k", "GRIND_WATCHDOG_B64": ""}
+    proc = subprocess.Popen(["bash", "-c", script], env=env, start_new_session=True)
+    try:
+        log = tmp_path / "vllm.log"
+        deadline = time.time() + 10
+        while time.time() < deadline and not (log.exists() and ("serving" in log.read_text() or "failed" in log.read_text())):
+            time.sleep(0.05)
+        text, exited = log.read_text(), (tmp_path / "vllm.exited").exists()
+        (tmp_path / "grind.quit").touch()  # what the watchdog does to end the container
+        proc.wait(timeout=10)
+        return text, exited
+    finally:
+        try:
+            os.killpg(proc.pid, 9)
+        except ProcessLookupError:
+            pass
+
+
+def test_start_script_serves_the_downloaded_files(tmp_path):
+    log, exited = run_start_script(tmp_path, 'while [ "$1" != -o ]; do shift; done; echo weights > "$2"')
+    assert f"serving {tmp_path}/models/Qwen4-35B-A3B-Unbound-Q4_K_M-00001-of-00002.gguf" in log and not exited
+    assert sorted(f.name for f in (tmp_path / "models").iterdir()) == [
+        "Qwen4-35B-A3B-Unbound-Q4_K_M-00001-of-00002.gguf", "Qwen4-35B-A3B-Unbound-Q4_K_M-00002-of-00002.gguf"]
+
+
+def test_download_drops_a_stalled_connection_and_resumes_where_it_stopped(tmp_path):
+    """The real curl against a server that sends part of a file and then hangs, once."""
+    import http.server
+    import shutil
+    import subprocess
+    import threading
+    if not shutil.which("curl"):
+        pytest.skip("needs curl")
+    payload, served = bytes(range(256)) * 4000, []  # ~1 MB
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            start = int((self.headers.get("Range") or "bytes=0-").removeprefix("bytes=").split("-")[0])
+            served.append(start)
+            self.send_response(206 if start else 200)
+            self.send_header("Content-Length", str(len(payload) - start))
+            if start:
+                self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
+            self.end_headers()
+            if len(served) == 1:  # first connection: a third of the file, then silence
+                self.wfile.write(payload[:len(payload) // 3])
+                self.wfile.flush()
+                threading.Event().wait(8)
+                return
+            self.wfile.write(payload[start:])
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    p = {"hf_model": "x/y", "hf_revision": "abc", "hf_files": ["Q4/model.gguf"]}
+    script = (pod._download(p).replace("https://huggingface.co/x/y/resolve/abc/Q4", f"http://127.0.0.1:{server.server_port}")
+              .replace("/tmp/", f"{tmp_path}/").replace("/models", f"{tmp_path}/models")
+              .replace("--speed-time 60", "--speed-time 2").replace("sleep 3", "sleep 0.1"))
+    done = subprocess.run(["bash", "-c", "download_ok=1\n" + script + 'exit $((1 - download_ok))'], timeout=60)
+    server.shutdown()
+    assert done.returncode == 0 and (tmp_path / "models" / "model.gguf").read_bytes() == payload
+    assert served == [0, len(payload) // 3]  # the second request asked only for what was missing
+    assert "interrupted; resuming (attempt 2)" in (tmp_path / "vllm.log").read_text()
+
+
+def test_start_script_reports_a_failed_download_instead_of_starting_the_server(tmp_path):
+    log, exited = run_start_script(tmp_path, 'echo "curl: (22) The requested URL returned error: 404" >&2; exit 22')
+    assert "weight download failed" in log and "curl: (22)" in log and "serving" not in log
+    assert "resuming (attempt 20)" in log and "attempt 21" not in log  # it gave the download a fair chance first
+    assert exited  # the watchdog reads this as a crash: `grind pod up` shows the log and the pod is deleted
+
+
+def test_presets_check_compares_the_served_files_not_the_commits(recorded_pod, monkeypatch, capsys):
+    def files(repo, rev):
+        if "heretic" in repo:
+            return None  # Hugging Face not reachable
+        tree = {"README.md": rev, "config.json": "c1", "model.safetensors": "w1",
+                "Q4_K_M/Qwen4-35B-A3B-Unbound-Q4_K_M-00001-of-00002.gguf": "g1",
+                "Q4_K_M/Qwen4-35B-A3B-Unbound-Q4_K_M-00002-of-00002.gguf": "g2"}
+        if "Unbound" in repo:
+            tree["Q8_0/other.gguf"] = rev  # a quant this preset does not serve was rebuilt
+        if "3.8" in repo and rev == "main":
+            tree["model.safetensors"] = "w2"  # new weights upstream
+        return tree
+    monkeypatch.setattr(pod, "_files", files)
+    monkeypatch.setattr(pod, "console", pod.Console(width=200))
+    pod.presets(check=True)
+    by_name, name = {}, None
+    for line in capsys.readouterr().out.splitlines():
+        if not line.startswith("    "):  # a preset's heading; its details are indented under it
+            name = line.lstrip("* ").split()[0]
+        by_name[name] = by_name.get(name, "") + line + "\n"
+    assert "has changed 1 of its files (e.g. model.safetensors)" in by_name["qwen3.8-27b"]
+    assert "--revision main" in by_name["qwen3.8-27b"]
+    assert "could not compare" in by_name["heretic-9b"]
+    # a new README and another quant upstream are not a change to what this preset serves
+    assert "serves the same files" in by_name["qwen4-35b-unbound"]
+
+
+def test_logs_explain_a_pod_that_does_not_answer(recorded_pod, monkeypatch):
+    def refuse(url, **k):
+        raise pod.httpx.ConnectError("no route")
+    monkeypatch.setattr(pod.httpx, "get", refuse)
+    with pytest.raises(SystemExit, match="not answering"):
+        pod.logs()
 
 
 @pytest.fixture
@@ -219,3 +379,9 @@ def test_watchdog_counts_llama_cpp_metrics(monkeypatch):
     body = "# HELP x\nllamacpp:prompt_tokens_total 120\nllamacpp:tokens_predicted_total 30\nllamacpp:requests_processing 1\n"
     monkeypatch.setattr(watchdog, "get", lambda url: (200, body))
     assert watchdog.metrics() == (150.0, 1.0)
+
+
+def test_watchdog_serves_the_whole_log_on_request(tmp_path, monkeypatch):
+    monkeypatch.setattr(watchdog, "LOG", str(tmp_path / "vllm.log"))
+    (tmp_path / "vllm.log").write_text("".join(f"line {i}\n" for i in range(1000)))
+    assert watchdog.tail(400)[0] == "line 600" and len(watchdog.tail(None, 5_000_000)) == 1000

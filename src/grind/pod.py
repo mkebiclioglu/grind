@@ -91,6 +91,8 @@ def _serve_command(p):
         "--max-model-len", str(p["max_model_len"]),
         *p.get("extra_args", []),
     ]
+    if p.get("hf_revision"):  # weights and tokenizer are pinned separately
+        args += ["--revision", p["hf_revision"], "--tokenizer-revision", p["hf_revision"]]
     if p.get("tool_parser"):
         args += ["--enable-auto-tool-choice", "--tool-call-parser", p["tool_parser"]]
     if p.get("reasoning_parser"):
@@ -107,14 +109,24 @@ def _download(p):
         return ""
     lines = [
         "mkdir -p /models",
+        # A connection that stalls (under 1 MB/s for a minute) is dropped, and every new attempt resumes the file
+        # where the last one stopped, which curl's own --retry does not promise.
+        "fetch() {",
+        "  local n=0",
+        '  until curl -fL -C - --speed-limit 1000000 --speed-time 60 -sS -o "$1" "$2" >> /tmp/vllm.log 2>&1; do',
+        "    n=$((n+1)); [ $n -ge 20 ] && return 1",
+        '    echo "[grind] download of $(basename "$1") interrupted; resuming (attempt $((n+1)))" >> /tmp/vllm.log',
+        "    sleep 3",
+        "  done",
+        "}",
         '( while sleep 20; do echo "[grind] downloaded $(du -sh /models | cut -f1)"; done ) >> /tmp/vllm.log &',
         "progress=$!; pids=",
     ]
     for f in files:
-        url = f"https://huggingface.co/{p['hf_model']}/resolve/main/{f}"
+        url = f"https://huggingface.co/{p['hf_model']}/resolve/{p.get('hf_revision') or 'main'}/{f}"
         out = "/models/" + PurePosixPath(f).name
-        lines.append(f"curl -fL --retry 5 -sS -o {shlex.quote(out)} {shlex.quote(url)} >> /tmp/vllm.log 2>&1 & pids=\"$pids $!\"")
-    lines += ["wait $pids", "kill $progress; wait $progress 2>/dev/null"]
+        lines.append(f"fetch {shlex.quote(out)} {shlex.quote(url)} & pids=\"$pids $!\"")
+    lines += ["for pid in $pids; do wait $pid || download_ok=0; done", "kill $progress; wait $progress 2>/dev/null"]
     return "".join(f"{line}\n" for line in lines)
 
 
@@ -127,9 +139,15 @@ def _start_script(p, key_env="GRIND_VLLM_KEY"):
         'echo "$GRIND_WATCHDOG_B64" | base64 -d > /tmp/grind_watchdog.py\n'
         "python3 /tmp/grind_watchdog.py &\n"
         + "".join(f"{line}\n" for line in p.get("pre_serve", []))
+        + "download_ok=1\n"
         + _download(p)
-        + f"{serve} >> /tmp/vllm.log 2>&1 &\n"
-        "server=$!\n"
+        + 'if [ "$download_ok" = 1 ]; then\n'
+        f"  {serve} >> /tmp/vllm.log 2>&1 &\n"
+        "  server=$!\n"
+        "else\n"  # without this the server would start on a partial file and die with an unrelated error
+        '  echo "[grind] weight download failed (see the curl error above); not starting the server" >> /tmp/vllm.log\n'
+        "  touch /tmp/vllm.exited; server=\n"
+        "fi\n"
         # Stay up after the server dies so its log can be read, and leave when the watchdog says so: the pod is
         # created with restarts.terminateOnExit, so this script returning is what deletes the pod.
         "until [ -e /tmp/grind.quit ]; do\n"
@@ -142,12 +160,73 @@ def _start_script(p, key_env="GRIND_VLLM_KEY"):
     )
 
 
-def presets():
+def _files(repo, rev):
+    """{path: content hash} for the files of a model repo at a revision, or None when Hugging Face can't be asked."""
+    url, found = f"https://huggingface.co/api/models/{repo}/tree/{rev}?recursive=true", {}
+    try:
+        while url:
+            r = httpx.get(url, timeout=20, follow_redirects=True)
+            if r.status_code != 200:
+                return None
+            found.update({f["path"]: (f.get("lfs") or {}).get("oid") or f.get("oid") for f in r.json() if f.get("type") == "file"})
+            url = (r.links.get("next") or {}).get("url")
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return found
+
+
+def _drift(p):
+    """Files this preset serves that differ between its pinned revision and upstream main; None if unknown.
+    Compares content, not commits: model repos get README commits daily, and a release tag is not on main."""
+    pinned, head = _files(p["hf_model"], p["hf_revision"]), _files(p["hf_model"], "main")
+    if pinned is None or head is None:
+        return None
+    docs = (".md", ".gitattributes", "LICENSE", "NOTICE", ".png", ".jpg", ".svg")
+    served = p.get("hf_files") or sorted(f for f in {*pinned, *head} if not f.endswith(docs))  # vLLM reads the repo
+    return [f for f in served if pinned.get(f) != head.get(f)]
+
+
+def presets(check=False):
     cfg = config.load()
     default = cfg["pod"].get("default_preset")
-    for name, pr in cfg["pod"].get("presets", {}).items():
+    for name in cfg["pod"].get("presets", {}):
+        _, p = config.pod_settings(cfg, name)
+        rev = p.get("hf_revision")
         mark = "*" if name == default else " "
-        console.print(f"{mark} {name:<22} {pr.get('hf_model')}  → profile [bold]{pr.get('profile')}[/]", highlight=False)
+        console.print(f"{mark} [bold]{name}[/]  → profile [bold]{p.get('profile')}[/]", highlight=False)
+        console.print(f"    {p.get('hf_model')} @ {rev[:10] if rev else '[yellow]main (not pinned)[/]'}"
+                      + (f"  ({PurePosixPath(p['hf_files'][0]).parent})" if p.get("hf_files") else ""), highlight=False)
+        console.print(f"    [dim]{p.get('engine', 'vllm')} · {escape(str(p.get('image')))}[/]", highlight=False)
+        if check and p.get("hf_model") and rev:
+            changed = _drift(p)
+            if changed is None:
+                console.print("    [yellow]could not compare with Hugging Face[/]")
+            elif not changed:
+                console.print("    [green]upstream main serves the same files[/]")
+            else:
+                console.print(f"    [yellow]upstream main has changed {len(changed)} of its files[/] "
+                              f"(e.g. {escape(changed[0])})", highlight=False, soft_wrap=True)
+                console.print(f"    [dim]try it: grind pod up -m {name} --revision main[/]", highlight=False, soft_wrap=True)
+    if not check:
+        console.print("[dim]* default. `grind pod presets --check` compares each pin with what upstream serves now.[/]")
+
+
+REQUIRED = ("image", "hf_model", "served_name", "profile", "gpus", "cloud", "disk_gb", "max_model_len",
+            "idle_minutes", "max_hours")
+
+
+def _check_preset(name, p):
+    """Refuse a preset that can't work before a pod is rented for it: a key missing after the pod exists would
+    leave it running with nothing recorded locally."""
+    missing = [k for k in REQUIRED if p.get(k) in (None, "", [])]
+    if p.get("engine", "vllm") == "llama.cpp" and not p.get("hf_files"):
+        missing.append("hf_files")
+    if p.get("engine", "vllm") not in ("vllm", "llama.cpp"):
+        sys.exit(f"Preset {name!r}: engine must be \"vllm\" or \"llama.cpp\", not {p['engine']!r}.")
+    if not p.get("min_cuda") and not p.get("cuda_versions"):
+        missing.append("cuda_versions (or min_cuda)")
+    if missing:
+        sys.exit(f"Preset {name!r} is missing: {', '.join(missing)}. See the built-in presets in config.py.")
 
 
 def _candidates(c, p, gpus):
@@ -184,18 +263,21 @@ def _create(c, body, p, gpus):
     sys.exit("No matching GPU available right now. Try again later or pass --gpu.")
 
 
-def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True):
+def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True, revision=None):
     cfg = config.load()
     try:
         preset, p = config.pod_settings(cfg, preset)
     except KeyError as e:
-        sys.exit(str(e))
+        sys.exit(e.args[0])
+    if revision:
+        p["hf_revision"] = revision
     if idle is not None:
         p["idle_minutes"] = idle
     if max_hours is not None:
         p["max_hours"] = max_hours
     if mtp is not None:
         p["mtp"] = mtp
+    _check_preset(preset, p)
     gpus = [gpu] if gpu else p["gpus"]
 
     st = _state()
@@ -238,6 +320,7 @@ def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True):
     st = {
         "id": pod["id"],
         "preset": preset,
+        "revision": p.get("hf_revision") or "main",
         "profile": p["profile"],
         "key": vkey,
         "created": time.time(),
@@ -249,7 +332,8 @@ def up(preset=None, idle=None, max_hours=None, gpu=None, mtp=None, wait=True):
     # config.load() lays these over the profile for as long as this state file exists
     st["model"] = {"base_url": st["url"], "api_key": vkey, "model": p["served_name"], "context_window": p["max_model_len"]}
     _save_state(st)
-    console.print(f"[bold]{preset}[/] ({p['hf_model']})")
+    rev = p.get("hf_revision")
+    console.print(f"[bold]{preset}[/] ({p['hf_model']} @ {rev[:10] if rev else 'main, not pinned'})", highlight=False)
     console.print(f"Pod [bold]{pod['id']}[/] on {gpu_name} at ${pod.get('cost')}/hr "
                   f"(auto-deletes after {p['idle_minutes']} min idle or {p['max_hours']}h).")
     console.print(f"Profile [bold]{p['profile']}[/] (the default model while the pod is up) points at {st['url']}")
@@ -319,7 +403,8 @@ def status():
         return
     pod = r.json()
     up_min = (time.time() - st["created"]) / 60
-    console.print(f"Pod {st['id']} [bold]{st.get('preset', '')}[/] {pod.get('status')} on {st['gpu']} at ${pod.get('cost')}/hr, "
+    rev = f" @ {st['revision'][:10]}" if st.get("revision") else ""
+    console.print(f"Pod {st['id']} [bold]{st.get('preset', '')}[/]{rev} {pod.get('status')} on {st['gpu']} at ${pod.get('cost')}/hr, "
                   f"up {up_min:.0f} min (~${up_min/60*float(pod.get('cost') or 0):.2f})")
     s = _watchdog_status(st)
     if s:
@@ -332,23 +417,33 @@ def status():
         console.print("Watchdog not reachable yet (container still starting).")
 
 
-def logs():
+def _fetch_log(st, everything=False):
+    """The server log from the pod's watchdog, or None when the watchdog does not answer."""
+    try:
+        r = httpx.get(st["watchdog"] + "/logs" + ("?all=1" if everything else ""),
+                      headers={"Authorization": f"Bearer {st['key']}"}, timeout=30)
+    except httpx.HTTPError:
+        return None
+    return r.text if r.status_code == 200 else None
+
+
+def logs(everything=False):
     st = _state()
     if not st:
-        sys.exit("No pod.")
-    r = httpx.get(st["watchdog"] + "/logs", headers={"Authorization": f"Bearer {st['key']}"}, timeout=15)
-    print(r.text if r.status_code == 200 else f"HTTP {r.status_code}")
+        sys.exit("No pod. Logs of earlier pods are in " + str(config.DATA / "pod-logs") + ".")
+    text = _fetch_log(st, everything)
+    if text is None:
+        sys.exit(f"Pod {st['id']} is not answering: its container is still starting, or the pod is gone "
+                 "(`grind pod status` tells which).")
+    print(text)
 
 
 def _keep_log(st):
-    """Save the server log locally: it dies with the pod."""
-    try:
-        r = httpx.get(st["watchdog"] + "/logs", headers={"Authorization": f"Bearer {st['key']}"}, timeout=15)
-    except httpx.HTTPError:
-        return
-    if r.status_code == 200:
+    """Save the whole server log locally: it dies with the pod."""
+    text = _fetch_log(st, everything=True)
+    if text is not None:
         path = config.DATA / "pod-logs" / f"{time.strftime('%Y%m%d-%H%M')}-{st['id']}.log"
-        config.write_private(path, r.text)
+        config.write_private(path, text)
         console.print(f"Server log saved to {path}")
 
 
