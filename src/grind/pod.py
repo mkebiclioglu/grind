@@ -119,7 +119,9 @@ def _download(p):
         "    sleep 3",
         "  done",
         "}",
-        '( while sleep 20; do echo "[grind] downloaded $(du -sh /models | cut -f1)"; done ) >> /tmp/vllm.log &',
+        # bytes written, not disk blocks allocated: the block count lags behind and can even shrink mid-download
+        '( while sleep 20; do echo "[grind] downloaded $( (du -sh --apparent-size /models 2>/dev/null || du -sh /models) '
+        '| cut -f1)"; done ) >> /tmp/vllm.log &',
         "progress=$!; pids=",
     ]
     for f in files:
