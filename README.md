@@ -54,8 +54,20 @@ A positional prompt starts a goal. Inside a session, use `/goal` followed by the
 
 - Press Ctrl-C to pause, then type a correction, press Enter to resume or use `/stop`.
 - After `grind -r`, use `/continue` to resume the goal.
-- Set `--max-steps` to pause after a fixed number of model calls. The default is unlimited. Add `-x` to exit after the goal finishes.
+- Set `--max-steps` to pause after a fixed number of model calls. The default is unlimited. Add `-x` to exit after the goal finishes; the exit status is 1 if it stopped without finishing.
 - When the context fills, grind asks the model for a handoff summary. Sessions and event logs live in `~/.local/share/grind/sessions`.
+
+## Reading a session
+
+Replies are rendered as markdown while they stream. The model's reasoning is indented and dimmed above the reply; `/thinking` or `--hide-thinking` collapses it to one line. A status line at the bottom shows what grind is waiting on and for how long. Each tool call is one block: the command or a diff of the edit, then the end of its output. The line under the prompt shows the model, effort, approval mode and how full the context is.
+
+Piped output (`grind -p "..." > answer.md`) is plain text. To turn rendering off in the terminal as well, or change the code colors:
+
+```toml
+[ui]
+markdown = false
+code_theme = "ansi_light"   # any Pygments theme
+```
 
 ## Approvals
 
@@ -110,6 +122,32 @@ grind pod down
 ```
 
 Run `grind pod down` when finished and verify the pod is gone in RunPod. Closing the terminal alone can leave it running. The watchdog defaults to 30 minutes idle or three hours total. Use `--idle` and `--max-hours` on startup to change those limits. Avoid sending secrets to third-party hosts.
+
+| Preset (`grind pod up -m`) | Model | Server | Profile |
+| --- | --- | --- | --- |
+| `qwen3.8-27b` (default) | [Qwen/Qwen3.8-27B-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | vLLM | `qwen` |
+| `heretic-9b` | [xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic](https://huggingface.co/xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic) | vLLM | `heretic` |
+| `qwen4-35b-abliterated` | [SC117/Qwen4-35B-A3B-abliterated-UD-GGUF](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF), Q4_K_M | llama.cpp | `qwen4` |
+| `qwen4-35b-unbound` | [nokeepai/Qwen4-35B-A3B-Unbound-GGUF](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-GGUF) v1.4, Q4_K_M | llama.cpp | `unbound` |
+
+The last three are uncensored builds: they answer requests the original models refuse, so read what they propose before approving it.
+
+### Pinned versions
+
+Each preset names the exact commit of the model repository it serves (`hf_revision`) and a fixed build of the server image, so a pod started next month runs the same weights and server as the one that was tested. `grind pod presets` lists the pins. `grind pod presets --check` asks Hugging Face whether the files a preset serves have changed since its pin.
+
+```bash
+grind pod up -m qwen4-35b-unbound --revision main   # try what upstream serves now, once
+```
+
+To move a pin for good, or to add a model, override the preset in `config.toml`. A preset of your own needs `hf_model`, `served_name`, `gpus` and `profile`, plus `hf_files` and `engine = "llama.cpp"` for a GGUF; everything else falls back to the shared `[pod]` settings.
+
+```toml
+[pod.presets.qwen4-35b-unbound]
+hf_revision = "5602bf05badf05ff423cefbda65ce652deeab713"
+```
+
+`grind pod logs --all` prints the server log from startup, and `grind pod down` saves it under `~/.local/share/grind/pod-logs`.
 
 See [config.py](src/grind/config.py) for the built-in profiles, model options and GPU presets. The [pod manager](src/grind/pod.py) handles startup and teardown.
 

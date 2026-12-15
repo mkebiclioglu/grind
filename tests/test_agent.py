@@ -78,6 +78,11 @@ def test_goal_mode_nudges_until_done(make_agent, tmp_path):
     assert any(m["role"] == "user" and m["content"] == agent_mod.NUDGE for m in a.messages)
     tool_msgs = [m for m in a.messages if m["role"] == "tool"]
     assert "hi" in tool_msgs[1]["content"]
+    # the user is shown the goal, each wait and tool run, and the model's own account of what it did
+    shown = dict(a.ui.log)
+    assert shown["goal_started"] == ("create hello.txt",)
+    assert shown["goal_finished"] == ("create hello.txt", "wrote and checked hello.txt")
+    assert ("waiting", ("qwen",)) in a.ui.log and ("running", ("bash",)) in a.ui.log
 
 
 def test_chat_mode_stops_on_text(make_agent):
@@ -427,3 +432,27 @@ def test_llama_cpp_context_error_counts_as_overflow():
         raise BadRequest("the request exceeds the available context size, try increasing it")
     with pytest.raises(providers.ContextOverflow):
         providers._with_retries(fn, lambda e: None)
+
+
+def test_unbound_profile_sends_the_model_card_sampling_settings():
+    from grind.providers import OpenAIProvider
+    p = config._merge(config.DEFAULTS, {})["models"]["unbound"]
+    kw, extra = OpenAIProvider({**p, "base_url": "http://x/v1"})._params()
+    assert kw == {"temperature": 0.7, "top_p": 0.95, "max_tokens": 16384}
+    assert extra == {"top_k": 20, "repeat_penalty": 1.0, "chat_template_kwargs": {"reasoning_effort": "high"}}
+
+
+def test_a_goal_that_did_not_finish_exits_nonzero(tmp_path, monkeypatch):
+    from grind import app
+    monkeypatch.setattr(config, "SESSIONS", tmp_path / "sessions")
+    monkeypatch.setattr(config, "POD_STATE", tmp_path / "pod.json")
+    monkeypatch.setattr(config, "CONFIG_PATH", tmp_path / "config.toml")
+    turns = {"left": [("", [call("goal_done", summary="ok")]), RuntimeError("server went away")]}
+
+    class Provider(Scripted):
+        def __init__(self, profile):
+            super().__init__([turns["left"].pop(0)])
+    monkeypatch.setattr(agent_mod.providers, "make", Provider)
+    args = ["-m", "claude", "-y", "-x", "-C", str(tmp_path)]
+    assert app.run([*args, "do the thing"]) == 0
+    assert app.run([*args, "do the thing"]) == 1

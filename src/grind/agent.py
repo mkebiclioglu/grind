@@ -82,6 +82,7 @@ class Agent:
         self.set_profile(profile_name)
         self.messages = []
         self.goal = None
+        self.goal_summary = ""  # what the model reported with goal_done
         self.usage = {"input_tokens": 0, "output_tokens": 0}
         self.last_context = 0
         self.id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
@@ -145,6 +146,8 @@ class Agent:
 
     def start_goal(self, goal):
         self.goal = goal
+        self.goal_summary = ""
+        self.ui.goal_started(goal)
         self.add({"role": "user", "content": GOAL_KICKOFF.format(goal=goal)})
         self._run(goal_mode=True)
 
@@ -175,7 +178,7 @@ class Agent:
                 raise
             steps += 1
             if outcome == "done":
-                self.ui.goal_finished(self.goal)
+                self.ui.goal_finished(self.goal, self.goal_summary)
                 self.goal = None
                 self.save()
                 return
@@ -248,9 +251,9 @@ class Agent:
                 self.ui.on_event(ev)
 
         t0 = time.time()
+        self.ui.waiting(self.profile_name)
         res = self.provider.complete(self.system, messages, self.tool_schemas(goal_mode), on_event, use_tools=use_tools)
-        if not quiet:
-            self.ui.end_stream()
+        self.ui.end_stream()
         u = res.usage or {}
         self.log("model", seconds=round(time.time() - t0, 1), usage=u, stop=res.stop, summary_call=not use_tools,
                  tool_calls=[c["function"]["name"] for c in res.message.get("tool_calls") or []])
@@ -332,6 +335,7 @@ class Agent:
         if name not in NAMES and not self._is_mcp(name):
             raise ToolError(f"Unknown tool {name!r}.")
         if name == "goal_done":
+            self.goal_summary = str(args.get("summary") or "")
             return "Goal marked complete."
         if name == "ask_user":
             return self.ui.ask(args.get("question", "")) or "(no answer; use your best judgment)"
@@ -347,6 +351,7 @@ class Agent:
                 note = f": {verdict}" if verdict not in ("n", "") else ""
                 raise ToolError(f"The user denied this {name} call{note}")
 
+        self.ui.running(name)
         out = self.mcp.call(name, args) if self._is_mcp(name) else getattr(self.tools, name)(**args)
         if name == "update_plan":
             self.ui.plan(self.tools.plan)

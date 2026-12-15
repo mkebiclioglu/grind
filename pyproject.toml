@@ -1,6 +1,6 @@
 [project]
 name = "grind"
-version = "0.1.0"
+version = "0.2.0"
 description = "A terminal agent harness for any chat model, with a goal mode that keeps working until the job is done."
 readme = "README.md"
 requires-python = ">=3.11"
